@@ -5,6 +5,16 @@ on:
     branches:
       - herver-dev
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub macOS runner"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-latest
+          - macos-15
 
 concurrency:
   group: ios-ipa-${{ github.ref }}
@@ -12,7 +22,7 @@ concurrency:
 
 jobs:
   build-ios-ipa:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 25
 
     steps:
