@@ -8,18 +8,19 @@ struct PDFBilingualLayout: Equatable {
 
     init(size: CGSize, divisions: [CGRect]) {
         let bounds = CGRect(origin: .zero, size: size)
-        let fold = divisions.map { $0.intersection(bounds) }.first {
-            !$0.isNull && !$0.isEmpty &&
-            (($0.height > size.height * 0.7 && $0.minX > 100 && bounds.maxX - $0.maxX > 100) ||
-             ($0.width > size.width * 0.7 && $0.minY > 90 && bounds.maxY - $0.maxY > 90))
+        let intersected: [CGRect] = divisions.map { $0.intersection(bounds) }
+        let fold: CGRect? = intersected.first { rect in
+            guard !rect.isNull && !rect.isEmpty else { return false }
+            let verticalFold = rect.height > size.height * 0.7 && rect.minX > 100 && (bounds.maxX - rect.maxX) > 100
+            let horizontalFold = rect.width > size.width * 0.7 && rect.minY > 90 && (bounds.maxY - rect.maxY) > 90
+            return verticalFold || horizontalFold
         }
         if let fold {
             let vertical = fold.height >= fold.width
-            let parts = bounds.divided(atDistance: vertical ? fold.minX : fold.minY,
-                                       from: vertical ? .minXEdge : .minYEdge)
+            let edge: CGRectEdge = vertical ? .minXEdge : .minYEdge
+            let parts = bounds.divided(atDistance: vertical ? fold.minX : fold.minY, from: edge)
             let first = parts.slice
-            let second = parts.remainder.divided(atDistance: vertical ? fold.width : fold.height,
-                                                 from: vertical ? .minXEdge : .minYEdge).remainder
+            let second = parts.remainder.divided(atDistance: vertical ? fold.width : fold.height, from: edge).remainder
             if first.width >= 236, second.width >= 270, first.height >= 176, second.height >= 212 {
                 original = first
                 text = second
