@@ -12,7 +12,7 @@ private struct ReaderServerStatusEnvelope: Decodable {
     var errorMsg: String?
 }
 
-struct ReaderServerShelfBook: Decodable {
+struct ReaderServerShelfBook: Decodable, Sendable {
     var bookUrl: String
     var tocUrl: String?
     var originName: String?
@@ -24,15 +24,22 @@ struct ReaderServerShelfBook: Decodable {
     var durChapterIndex: Int?
 }
 
-struct ReaderServerChapter: Decodable {
+struct ReaderServerChapter: Decodable, Sendable {
     var url: String?
     var title: String
     var index: Int?
 }
 
-struct ReaderServerRoute {
+struct ReaderServerRoute: Sendable {
     var book: ReaderServerShelfBook
     var chapters: [ReaderServerChapter]
+}
+
+struct NASConnectionTestResult: Sendable, Equatable {
+    var isReachable: Bool
+    var matchedURL: URL?
+    var isFallback: Bool
+    var message: String
 }
 
 private enum ReaderServerReadError: LocalizedError {
@@ -62,6 +69,72 @@ enum ReaderServerChapterMatching {
         return withoutNote.unicodeScalars.filter {
             !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.punctuationCharacters.contains($0)
         }.map(String.init).joined()
+    }
+}
+
+/// Preserves complete raw JSON payloads of Reader3 book sources keyed by `(storeID, bookSourceUrl)`
+/// so toggling `enabled` never overwrites or strips rule fields managed by server-side scripts.
+@MainActor
+private enum ReaderServerSourceRawCache {
+    static var byStore: [ObjectIdentifier: [String: Data]] = [:]
+
+    static func store(_ rawMap: [String: Data], for store: AppStore) {
+        byStore[ObjectIdentifier(store)] = rawMap
+    }
+
+    static func rawData(for sourceURL: String, in store: AppStore) -> Data? {
+        byStore[ObjectIdentifier(store)]?[sourceURL]
+    }
+
+    static func update(_ data: Data, for sourceURL: String, in store: AppStore) {
+        let key = ObjectIdentifier(store)
+        var map = byStore[key] ?? [:]
+        map[sourceURL] = data
+        byStore[key] = map
+    }
+}
+
+private enum ReaderServerQueryEncoding {
+    private static let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+    static func encode(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    static func makeURL(baseURL: URL, path: String, queryParameters: [(String, String)] = []) -> URL? {
+        let normalizedBase = normalizedBaseURL(baseURL)
+        let targetURL: URL
+        if path.isEmpty {
+            targetURL = normalizedBase
+        } else {
+            guard let resolved = URL(string: path, relativeTo: normalizedBase)?.absoluteURL else {
+                return nil
+            }
+            targetURL = resolved
+        }
+        guard !queryParameters.isEmpty else { return targetURL }
+        guard var components = URLComponents(url: targetURL, resolvingAgainstBaseURL: true) else {
+            return nil
+        }
+        let encodedPairs = queryParameters.map { "\(encode($0.0))=\(encode($0.1))" }.joined(separator: "&")
+        if let existing = components.percentEncodedQuery, !existing.isEmpty {
+            components.percentEncodedQuery = "\(existing)&\(encodedPairs)"
+        } else {
+            components.percentEncodedQuery = encodedPairs
+        }
+        return components.url
+    }
+
+    static func normalizedBaseURL(_ url: URL) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
+            return url
+        }
+        if components.path.isEmpty {
+            components.path = "/"
+        } else if !components.path.hasSuffix("/") {
+            components.path += "/"
+        }
+        return components.url ?? url
     }
 }
 
@@ -242,6 +315,7 @@ extension AppStore {
 
         do {
             let shelf: ReaderServerEnvelope<[ReaderServerShelfBook]> = try await readerServerGET("reader3/getShelfBookWithCacheInfo", connection: connection)
+            isReaderServerReachable = true
             guard shelf.isSuccess, let shelfBooks = shelf.data else {
                 activityMessage = shelf.errorMsg?.isEmpty == false ? shelf.errorMsg! : "Reader 书架同步失败"
                 return
@@ -259,7 +333,7 @@ extension AppStore {
                 let coverImageURL = await readerServerCoverURL(for: shelfBook, connection: connection)
                 let book = makeLocalBook(from: shelfBook, chapters: chapters, currentContent: currentContent, coverImageURL: coverImageURL)
 
-                if let index = books.firstIndex(where: { $0.remoteBookURL == remoteURL }) {
+                if let index = books.firstIndex(where: { ($0.remoteBookURLString ?? $0.remoteBookURL?.absoluteString) == originalBookURLString || $0.remoteBookURL == remoteURL }) {
                     try hydrateIfNeeded(books[index].id)
                     books[index].summary = book.summary
                     books[index].sourceName = book.sourceName
@@ -285,6 +359,463 @@ extension AppStore {
             activityMessage = "已同步 Reader 书架：新增 \(importedCount) 本，更新 \(updatedCount) 本"
         } catch {
             activityMessage = "Reader 书架同步失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Reader3 Book Sources & Native Search
+
+    func loadReaderServerBookSources() async {
+        guard let connection = readerServerConnection else {
+            isReaderServerReachable = false
+            readerServerSources = []
+            return
+        }
+
+        isLoadingReaderServerSources = true
+        defer { isLoadingReaderServerSources = false }
+
+        do {
+            let (data, _, _) = try await readerServerData(
+                path: "reader3/getBookSources",
+                method: "GET",
+                timeout: 10,
+                connection: connection
+            )
+            isReaderServerReachable = true
+
+            let decoded = try parseReaderServerSourcesPayload(data)
+            ReaderServerSourceRawCache.store(decoded.rawMap, for: self)
+            readerServerSources = decoded.sources.sorted { lhs, rhs in
+                let leftOrder = lhs.customOrder ?? Int.max
+                let rightOrder = rhs.customOrder ?? Int.max
+                if leftOrder != rightOrder {
+                    return leftOrder < rightOrder
+                }
+                return lhs.bookSourceName.localizedStandardCompare(rhs.bookSourceName) == .orderedAscending
+            }
+        } catch {
+            activityMessage = "读取服务器书源失败：\(error.localizedDescription)"
+        }
+    }
+
+    func setReaderServerBookSourceEnabled(_ source: ReaderServerBookSource, enabled: Bool) async {
+        guard let connection = readerServerConnection else {
+            activityMessage = "尚未配置阅读服务器"
+            return
+        }
+
+        let previousIndex = readerServerSources.firstIndex(where: { $0.bookSourceUrl == source.bookSourceUrl })
+        let previousEnabled = previousIndex.flatMap { readerServerSources[$0].enabled }
+        if let index = previousIndex {
+            readerServerSources[index].enabled = enabled
+        }
+
+        do {
+            var rawData = ReaderServerSourceRawCache.rawData(for: source.bookSourceUrl, in: self)
+            if rawData == nil {
+                let (data, _, _) = try await readerServerData(
+                    path: "reader3/getBookSources",
+                    method: "GET",
+                    timeout: 10,
+                    connection: connection
+                )
+                let parsed = try parseReaderServerSourcesPayload(data)
+                ReaderServerSourceRawCache.store(parsed.rawMap, for: self)
+                rawData = parsed.rawMap[source.bookSourceUrl]
+            }
+
+            guard let sourceData = rawData,
+                  var rawObject = try JSONSerialization.jsonObject(with: sourceData) as? [String: Any] else {
+                throw AppServiceError.serverError("未在阅读服务器中找到完整书源配置，已取消修改以保护书源规则")
+            }
+
+            rawObject["enabled"] = enabled
+            let updatedData = try JSONSerialization.data(withJSONObject: rawObject)
+            let response: ReaderServerStatusEnvelope = try await readerServerPOSTData(
+                "reader3/saveBookSource",
+                bodyData: updatedData,
+                timeout: 12,
+                connection: connection
+            )
+            guard response.isSuccess else {
+                throw AppServiceError.serverError(response.errorMsg ?? "更新书源状态失败")
+            }
+
+            ReaderServerSourceRawCache.update(updatedData, for: source.bookSourceUrl, in: self)
+            isReaderServerReachable = true
+            activityMessage = enabled ? "已启用书源：\(source.bookSourceName)" : "已停用书源：\(source.bookSourceName)"
+        } catch {
+            if let index = previousIndex, readerServerSources.indices.contains(index) {
+                readerServerSources[index].enabled = previousEnabled
+            }
+            activityMessage = "更新书源状态失败：\(error.localizedDescription)"
+        }
+    }
+
+    func startReaderServerSearch(keyword: String, sourceURL: String? = nil) {
+        readerServerSearchTask?.cancel()
+        readerServerSearchTask = nil
+
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            readerServerSearchResults = []
+            readerServerSearchError = nil
+            isReaderServerSearching = false
+            return
+        }
+
+        guard let connection = readerServerConnection else {
+            readerServerSearchResults = []
+            readerServerSearchError = "尚未配置阅读服务器"
+            isReaderServerSearching = false
+            return
+        }
+
+        isReaderServerSearching = true
+        readerServerSearchError = nil
+        readerServerSearchResults = []
+
+        readerServerSearchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runReaderServerSearch(keyword: trimmed, sourceURL: sourceURL, connection: connection)
+        }
+    }
+
+    func cancelReaderServerSearch() {
+        readerServerSearchTask?.cancel()
+        readerServerSearchTask = nil
+        isReaderServerSearching = false
+        activityMessage = readerServerSearchResults.isEmpty
+            ? "已停止搜索"
+            : "已停止搜索，保留 \(readerServerSearchResults.count) 条结果"
+    }
+
+    @discardableResult
+    func addReaderServerSearchBookToShelf(_ item: ReaderServerSearchBook, openAfterAdding: Bool = false) async -> Book? {
+        guard let connection = readerServerConnection else {
+            activityMessage = "还没有配置阅读服务器"
+            return nil
+        }
+
+        var payload: [String: Any] = [
+            "name": item.name,
+            "author": item.author ?? "",
+            "bookUrl": item.bookUrl,
+            "origin": item.origin,
+            "originName": item.originName ?? "",
+            "type": 0
+        ]
+        if let tocUrl = item.tocUrl, !tocUrl.isEmpty { payload["tocUrl"] = tocUrl }
+        if let coverUrl = item.coverUrl, !coverUrl.isEmpty { payload["coverUrl"] = coverUrl }
+        if let intro = item.intro, !intro.isEmpty { payload["intro"] = intro }
+        if let latest = item.latestChapterTitle, !latest.isEmpty { payload["latestChapterTitle"] = latest }
+        if let kind = item.kind, !kind.isEmpty { payload["kind"] = kind }
+        if let wordCount = item.wordCount, !wordCount.isEmpty { payload["wordCount"] = wordCount }
+
+        activityMessage = "正在加入书架：\(item.name)"
+        do {
+            let status: ReaderServerStatusEnvelope = try await readerServerPOST(
+                "reader3/saveBook",
+                body: payload,
+                timeout: 15,
+                connection: connection
+            )
+            isReaderServerReachable = true
+            guard status.isSuccess else {
+                activityMessage = status.errorMsg?.isEmpty == false ? status.errorMsg! : "保存到阅读服务器书架失败"
+                return nil
+            }
+
+            let shelfBook = ReaderServerShelfBook(
+                bookUrl: item.bookUrl,
+                tocUrl: item.tocUrl,
+                originName: item.originName,
+                name: item.name,
+                author: item.author,
+                coverUrl: item.coverUrl,
+                intro: item.intro,
+                durChapterTitle: item.latestChapterTitle,
+                durChapterIndex: 0
+            )
+
+            var chapters = (try? await readerServerChapters(for: shelfBook, connection: connection)) ?? []
+            if chapters.isEmpty {
+                chapters = (try? await readerServerChapters(for: shelfBook, connection: connection, refresh: true)) ?? []
+            }
+            let firstRemoteIndex = max(chapters.first?.index ?? 0, 0)
+            let firstContent: String
+            if openAfterAdding {
+                firstContent = (try? await readerServerContent(bookURLString: item.bookUrl, index: firstRemoteIndex, connection: connection)) ?? ""
+            } else {
+                firstContent = ""
+            }
+            var resolvedShelfBook = shelfBook
+            resolvedShelfBook.durChapterIndex = firstRemoteIndex
+            let coverImageURL = await readerServerCoverURL(for: resolvedShelfBook, connection: connection)
+            let incomingBook = makeLocalBook(
+                from: resolvedShelfBook,
+                chapters: chapters,
+                currentContent: firstContent,
+                coverImageURL: coverImageURL
+            )
+
+            let remoteURL = URL(string: item.bookUrl)
+            let resultBook: Book
+            if let existingIndex = books.firstIndex(where: {
+                ($0.remoteBookURLString ?? $0.remoteBookURL?.absoluteString) == item.bookUrl
+                    || (remoteURL != nil && $0.remoteBookURL == remoteURL)
+            }) {
+                try? hydrateIfNeeded(books[existingIndex].id)
+                books[existingIndex].title = incomingBook.title
+                books[existingIndex].author = incomingBook.author
+                if !incomingBook.summary.isEmpty {
+                    books[existingIndex].summary = incomingBook.summary
+                }
+                books[existingIndex].sourceName = incomingBook.sourceName
+                books[existingIndex].remoteBookURL = remoteURL
+                books[existingIndex].remoteBookURLString = item.bookUrl
+                books[existingIndex].isReaderServerBacked = true
+                books[existingIndex].coverImageURL = incomingBook.coverImageURL ?? books[existingIndex].coverImageURL
+                books[existingIndex].updatedAt = .now
+                if !incomingBook.chapters.isEmpty {
+                    books[existingIndex].chapters = mergeLocalChapters(existing: books[existingIndex].chapters, incoming: incomingBook.chapters)
+                }
+                resultBook = books[existingIndex]
+            } else {
+                books.insert(incomingBook, at: 0)
+                resultBook = incomingBook
+            }
+
+            if openAfterAdding {
+                selectedBook = resultBook
+            }
+            lastReaderServerSyncAt = .now
+            persistReaderSyncState()
+            save()
+            activityMessage = "已加入书架：\(resultBook.title)"
+            return resultBook
+        } catch {
+            activityMessage = "加入书架失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    // MARK: - Connection Test & WebDAV Fallback Helpers
+
+    func testNASConnection(_ connection: NASConnection) async -> NASConnectionTestResult {
+        var orderedCandidates: [(url: URL, isFallback: Bool)] = [(connection.baseURL, false)]
+        if let fallback = connection.fallbackURL, fallback != connection.baseURL {
+            orderedCandidates.append((fallback, true))
+        }
+
+        switch connection.kind {
+        case .readerServer:
+            var lastErrorMessage = "无法连接到阅读服务器"
+            for candidate in orderedCandidates {
+                guard let probeURL = ReaderServerQueryEncoding.makeURL(baseURL: candidate.url, path: "") else {
+                    continue
+                }
+                var request = URLRequest(url: probeURL, timeoutInterval: 5)
+                request.httpMethod = "GET"
+                request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                request.setValue("Mozilla/5.0 YuanYue", forHTTPHeaderField: "User-Agent")
+                if let auth = readerServerAuthHeader(for: connection) {
+                    request.setValue(auth, forHTTPHeaderField: "Authorization")
+                }
+                do {
+                    let (_, response) = try await readerSession.data(for: request)
+                    guard let http = response as? HTTPURLResponse else {
+                        lastErrorMessage = "服务器响应无效"
+                        continue
+                    }
+                    if http.statusCode == 401 {
+                        return NASConnectionTestResult(
+                            isReachable: false,
+                            matchedURL: candidate.url,
+                            isFallback: candidate.isFallback,
+                            message: "认证失败，请检查用户名和密码"
+                        )
+                    }
+                    if (200..<500).contains(http.statusCode) {
+                        markActiveBaseURL(candidate.url, for: connection)
+                        let tag = candidate.isFallback ? "备用地址" : "主地址"
+                        return NASConnectionTestResult(
+                            isReachable: true,
+                            matchedURL: candidate.url,
+                            isFallback: candidate.isFallback,
+                            message: "连接成功 · 命中\(tag)（\(candidate.url.host ?? candidate.url.absoluteString)）"
+                        )
+                    }
+                    lastErrorMessage = "服务器返回 HTTP \(http.statusCode)"
+                } catch {
+                    lastErrorMessage = error.localizedDescription
+                }
+            }
+            return NASConnectionTestResult(isReachable: false, matchedURL: nil, isFallback: false, message: lastErrorMessage)
+
+        case .webDAV:
+            var lastErrorMessage = "无法连接 WebDAV 服务"
+            for candidate in orderedCandidates {
+                let targetPath = resolvedWebDAVPath(baseURL: candidate.url, defaultPath: connection.defaultPath)
+                do {
+                    let items = try await webDAVClient.listDirectory(connection: connection, path: targetPath)
+                    markActiveBaseURL(candidate.url, for: connection)
+                    let tag = candidate.isFallback ? "备用地址" : "主地址"
+                    return NASConnectionTestResult(
+                        isReachable: true,
+                        matchedURL: candidate.url,
+                        isFallback: candidate.isFallback,
+                        message: "连接成功 · 命中\(tag)（读取到 \(items.count) 项）"
+                    )
+                } catch AppServiceError.unauthorized {
+                    return NASConnectionTestResult(
+                        isReachable: false,
+                        matchedURL: candidate.url,
+                        isFallback: candidate.isFallback,
+                        message: "认证失败，请检查用户名和密码"
+                    )
+                } catch AppServiceError.forbidden {
+                    return NASConnectionTestResult(
+                        isReachable: false,
+                        matchedURL: candidate.url,
+                        isFallback: candidate.isFallback,
+                        message: "没有权限访问目标目录，请检查账号权限或默认目录"
+                    )
+                } catch {
+                    lastErrorMessage = error.localizedDescription
+                }
+            }
+            return NASConnectionTestResult(isReachable: false, matchedURL: nil, isFallback: false, message: lastErrorMessage)
+
+        case .goNovel, .smb, .sftp:
+            return NASConnectionTestResult(
+                isReachable: false,
+                matchedURL: nil,
+                isFallback: false,
+                message: "\(connection.kind.title) 暂不支持在线连接测试"
+            )
+        }
+    }
+
+    func initialWebDAVURL(for connection: NASConnection) -> URL {
+        resolvedWebDAVPath(baseURL: activeBaseURL(for: connection), defaultPath: connection.defaultPath)
+    }
+
+    func isUsingFallbackBaseURL(for connection: NASConnection) -> Bool {
+        guard let fallback = connection.fallbackURL else { return false }
+        return activeNASBaseURLs[connection.id] == fallback && fallback != connection.baseURL
+    }
+
+    @discardableResult
+    func browseWebDAVWithFallback(_ connection: NASConnection, path: URL) async -> URL {
+        var resolvedPath = path
+        let candidates = candidateBaseURLs(for: connection)
+        await browseNAS(connection) {
+            var lastError: Error = AppServiceError.invalidResponse
+            for (offset, candidateBase) in candidates.enumerated() {
+                let target = self.rebasedWebDAVURL(path, in: connection, to: candidateBase)
+                do {
+                    let items = try await self.webDAVClient.listDirectory(connection: connection, path: target)
+                    self.markActiveBaseURL(candidateBase, for: connection)
+                    resolvedPath = target
+                    return items
+                } catch {
+                    if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                        throw error
+                    }
+                    lastError = error
+                    let hasMore = offset < candidates.count - 1
+                    if hasMore && self.shouldFallbackToNextBaseURL(after: error) {
+                        continue
+                    }
+                    throw error
+                }
+            }
+            throw lastError
+        }
+        return resolvedPath
+    }
+
+    @discardableResult
+    func importNASItemWithFallback(_ item: NASItem, from connection: NASConnection) async -> Bool {
+        guard !item.isDirectory else { return false }
+        guard BookFormat.localFileFormat(for: item.url) != nil else {
+            activityMessage = "请选择 TXT、EPUB、PDF、CBZ 或图片 ZIP 文件。"
+            return false
+        }
+
+        let taskID = UUID()
+        downloads.insert(
+            DownloadTaskItem(
+                id: taskID,
+                bookID: UUID(),
+                title: item.name,
+                sourceName: connection.name,
+                progress: 0.1,
+                state: .running,
+                message: "正在缓存 NAS 文件",
+                createdAt: .now
+            ),
+            at: 0
+        )
+        saveMetadata()
+
+        let candidates = candidateBaseURLs(for: connection)
+        do {
+            var cachedURL: URL?
+            var lastError: Error = AppServiceError.invalidResponse
+            for (offset, candidateBase) in candidates.enumerated() {
+                let targetURL = rebasedWebDAVURL(item.url, in: connection, to: candidateBase)
+                var candidateItem = item
+                candidateItem.url = targetURL
+                do {
+                    cachedURL = try await webDAVClient.downloadFile(connection: connection, item: candidateItem, cache: cache)
+                    markActiveBaseURL(candidateBase, for: connection)
+                    break
+                } catch {
+                    if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                        throw error
+                    }
+                    lastError = error
+                    let hasMore = offset < candidates.count - 1
+                    if hasMore && shouldFallbackToNextBaseURL(after: error) {
+                        continue
+                    }
+                    throw error
+                }
+            }
+
+            guard let fileURL = cachedURL else { throw lastError }
+            let sourceName = connection.name
+            let book = try await Task.detached(priority: .userInitiated) { [cache] in
+                do {
+                    return try self.buildImportedBook(from: fileURL, defaultAuthor: "NAS", sourceName: sourceName)
+                } catch {
+                    cache.discardFailedImport(fileURL)
+                    throw error
+                }
+            }.value
+
+            books.insert(book, at: 0)
+            selectedBook = book
+            if let index = downloads.firstIndex(where: { $0.id == taskID }) {
+                downloads[index].bookID = book.id
+                downloads[index].progress = 1
+                downloads[index].state = .finished
+                downloads[index].message = "已导入 \(book.fileFormatTitle)"
+            }
+            activityMessage = "已导入 \(book.fileFormatTitle)：\(book.title)"
+            save()
+            return true
+        } catch {
+            if let index = downloads.firstIndex(where: { $0.id == taskID }) {
+                downloads[index].progress = 0
+                downloads[index].state = .failed
+                downloads[index].message = error.localizedDescription
+            }
+            activityMessage = "导入失败：\(error.localizedDescription)"
+            saveMetadata()
+            return false
         }
     }
 
@@ -314,25 +845,343 @@ extension AppStore {
         }
     }
 
-    private func checkReaderServerReachability(_ connection: NASConnection) async -> Bool {
-        var request = URLRequest(url: connection.baseURL, timeoutInterval: 3.5)
-        request.httpMethod = "GET"
-        request.setValue("Mozilla/5.0 YuanYue", forHTTPHeaderField: "User-Agent")
-        if let auth = readerServerAuthHeader(for: connection) {
-            request.setValue(auth, forHTTPHeaderField: "Authorization")
+    // MARK: - Private Reader3 Search Implementation
+
+    private func runReaderServerSearch(keyword: String, sourceURL: String?, connection: NASConnection) async {
+        defer {
+            if !Task.isCancelled {
+                isReaderServerSearching = false
+            }
         }
-        do {
-            let (_, response) = try await readerSession.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return false }
-            return (200..<500).contains(http.statusCode)
-        } catch {
-            return false
+
+        if readerServerSources.isEmpty {
+            await loadReaderServerBookSources()
+            if Task.isCancelled { return }
+        }
+
+        let targetSources: [ReaderServerBookSource]
+        if let sourceURL, !sourceURL.isEmpty {
+            if let match = readerServerSources.first(where: { $0.bookSourceUrl == sourceURL }) {
+                targetSources = [match]
+            } else {
+                targetSources = [ReaderServerBookSource(bookSourceUrl: sourceURL, bookSourceName: sourceURL)]
+            }
+        } else {
+            targetSources = readerServerSources.filter(\.isEnabled)
+        }
+
+        guard !targetSources.isEmpty else {
+            readerServerSearchError = "阅读服务器中没有已启用的书源，请先在右上角「书源」中启用或刷新。"
+            return
+        }
+
+        let session = readerSession
+        let authHeader = readerServerAuthHeader(for: connection)
+        let candidateURLs = candidateBaseURLs(for: connection)
+        let orderMap = Dictionary(uniqueKeysWithValues: targetSources.enumerated().map { ($0.element.bookSourceUrl, $0.offset) })
+        let totalCount = targetSources.count
+        let maxConcurrency = 6
+
+        activityMessage = "正在通过 \(totalCount) 个服务器书源搜索「\(keyword)」…"
+
+        var seenKeys = Set<String>()
+        var accumulated: [ReaderServerSearchBook] = []
+        var completedCount = 0
+        var successCount = 0
+        var networkErrorCount = 0
+
+        await withTaskGroup(of: (items: [ReaderServerSearchBook], matchedBase: URL?, networkFailed: Bool).self) { group in
+            var nextIndex = 0
+            let initialBatch = min(maxConcurrency, targetSources.count)
+            for _ in 0..<initialBatch {
+                let source = targetSources[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    await Self.fetchReaderServerSearchItems(
+                        session: session,
+                        candidateBaseURLs: candidateURLs,
+                        authHeader: authHeader,
+                        keyword: keyword,
+                        source: source
+                    )
+                }
+            }
+
+            while let outcome = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    return
+                }
+                completedCount += 1
+                if let matched = outcome.matchedBase {
+                    markActiveBaseURL(matched, for: connection)
+                    isReaderServerReachable = true
+                    successCount += 1
+                } else if outcome.networkFailed {
+                    networkErrorCount += 1
+                }
+
+                var didAdd = false
+                for item in outcome.items {
+                    let dedupKey = "\(item.origin)|\(item.bookUrl)"
+                    guard seenKeys.insert(dedupKey).inserted else { continue }
+                    accumulated.append(item)
+                    didAdd = true
+                }
+
+                if didAdd {
+                    let sorted = Self.sortSearchResults(accumulated, keyword: keyword, orderMap: orderMap)
+                    readerServerSearchResults = sorted
+                }
+                activityMessage = "已搜索 \(completedCount)/\(totalCount) 个书源，找到 \(accumulated.count) 本"
+
+                if nextIndex < targetSources.count {
+                    let source = targetSources[nextIndex]
+                    nextIndex += 1
+                    let updatedCandidates = candidateBaseURLs(for: connection)
+                    group.addTask {
+                        await Self.fetchReaderServerSearchItems(
+                            session: session,
+                            candidateBaseURLs: updatedCandidates,
+                            authHeader: authHeader,
+                            keyword: keyword,
+                            source: source
+                        )
+                    }
+                }
+            }
+        }
+
+        if Task.isCancelled { return }
+        if accumulated.isEmpty && successCount == 0 && networkErrorCount > 0 {
+            readerServerSearchError = "无法连接到阅读服务器，请检查网络或主/备地址配置。"
+        } else {
+            readerServerSearchError = nil
+            activityMessage = "搜索完成，共找到 \(accumulated.count) 本"
         }
     }
 
+    private nonisolated static func fetchReaderServerSearchItems(
+        session: URLSession,
+        candidateBaseURLs: [URL],
+        authHeader: String?,
+        keyword: String,
+        source: ReaderServerBookSource
+    ) async -> (items: [ReaderServerSearchBook], matchedBase: URL?, networkFailed: Bool) {
+        var sawNetworkError = false
+        for (offset, baseURL) in candidateBaseURLs.enumerated() {
+            guard !Task.isCancelled else { return ([], nil, false) }
+            guard let url = ReaderServerQueryEncoding.makeURL(
+                baseURL: baseURL,
+                path: "reader3/searchBook",
+                queryParameters: [
+                    ("key", keyword),
+                    ("bookSourceUrl", source.bookSourceUrl),
+                    ("page", "1")
+                ]
+            ) else {
+                continue
+            }
+
+            let hasMore = offset < candidateBaseURLs.count - 1
+            var request = URLRequest(url: url, timeoutInterval: hasMore ? 6 : 12)
+            request.httpMethod = "GET"
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("Mozilla/5.0 YuanYue", forHTTPHeaderField: "User-Agent")
+            if let authHeader {
+                request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+            }
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else { continue }
+                if [502, 503, 504].contains(http.statusCode), hasMore {
+                    sawNetworkError = true
+                    continue
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    return ([], baseURL, false)
+                }
+                let parsed = decodeSearchBooksLossy(from: data, fallbackSource: source)
+                return (parsed, baseURL, false)
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    return ([], nil, false)
+                }
+                sawNetworkError = true
+                if hasMore && Self.isFallbackWorthyError(error) {
+                    continue
+                }
+                return ([], nil, true)
+            }
+        }
+        return ([], nil, sawNetworkError)
+    }
+
+    private nonisolated static func decodeSearchBooksLossy(
+        from data: Data,
+        fallbackSource: ReaderServerBookSource
+    ) -> [ReaderServerSearchBook] {
+        if let envelope = try? JSONDecoder.appDecoder.decode(ReaderServerEnvelope<[ReaderServerSearchBook]>.self, from: data),
+           envelope.isSuccess, let books = envelope.data {
+            return books.map { item in
+                var normalized = item
+                if normalized.origin.isEmpty { normalized.origin = fallbackSource.bookSourceUrl }
+                if normalized.originName?.isEmpty != false { normalized.originName = fallbackSource.bookSourceName }
+                return normalized
+            }
+        }
+
+        // Fallback lossy parsing in case an individual source emits non-string values for optional fields.
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let isSuccess = root["isSuccess"] as? Bool, isSuccess,
+              let rawItems = root["data"] as? [[String: Any]] else {
+            return []
+        }
+
+        func stringValue(_ value: Any?) -> String? {
+            if let text = value as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            if let number = value as? NSNumber {
+                return number.stringValue
+            }
+            return nil
+        }
+
+        return rawItems.compactMap { dict in
+            guard let bookUrl = stringValue(dict["bookUrl"]),
+                  let name = stringValue(dict["name"]) else {
+                return nil
+            }
+            let origin = stringValue(dict["origin"]) ?? fallbackSource.bookSourceUrl
+            let originName = stringValue(dict["originName"]) ?? fallbackSource.bookSourceName
+            return ReaderServerSearchBook(
+                bookUrl: bookUrl,
+                origin: origin,
+                originName: originName,
+                name: name,
+                author: stringValue(dict["author"]),
+                coverUrl: stringValue(dict["coverUrl"]),
+                intro: stringValue(dict["intro"]),
+                latestChapterTitle: stringValue(dict["latestChapterTitle"]),
+                tocUrl: stringValue(dict["tocUrl"]),
+                kind: stringValue(dict["kind"]),
+                wordCount: stringValue(dict["wordCount"])
+            )
+        }
+    }
+
+    private nonisolated static func sortSearchResults(
+        _ items: [ReaderServerSearchBook],
+        keyword: String,
+        orderMap: [String: Int]
+    ) -> [ReaderServerSearchBook] {
+        let lowerKeyword = keyword.lowercased()
+
+        func relevanceRank(_ item: ReaderServerSearchBook) -> Int {
+            let title = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let author = (item.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if title == lowerKeyword { return 0 }
+            if title.hasPrefix(lowerKeyword) { return 1 }
+            if title.contains(lowerKeyword) { return 2 }
+            if author == lowerKeyword { return 3 }
+            if author.contains(lowerKeyword) { return 4 }
+            return 5
+        }
+
+        return items.sorted { lhs, rhs in
+            let leftRank = relevanceRank(lhs)
+            let rightRank = relevanceRank(rhs)
+            if leftRank != rightRank {
+                return leftRank < rightRank
+            }
+            let leftOrder = orderMap[lhs.origin] ?? Int.max
+            let rightOrder = orderMap[rhs.origin] ?? Int.max
+            if leftOrder != rightOrder {
+                return leftOrder < rightOrder
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private func parseReaderServerSourcesPayload(_ data: Data) throws -> (sources: [ReaderServerBookSource], rawMap: [String: Data]) {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AppServiceError.invalidResponse
+        }
+        guard let isSuccess = root["isSuccess"] as? Bool, isSuccess else {
+            let msg = root["errorMsg"] as? String ?? "获取书源列表失败"
+            throw AppServiceError.serverError(msg)
+        }
+        guard let rawItems = root["data"] as? [[String: Any]] else {
+            return ([], [:])
+        }
+
+        var rawMap: [String: Data] = [:]
+        var decodedSources: [ReaderServerBookSource] = []
+        var seenURLs = Set<String>()
+        rawMap.reserveCapacity(rawItems.count)
+        decodedSources.reserveCapacity(rawItems.count)
+
+        for dict in rawItems {
+            guard let url = dict["bookSourceUrl"] as? String, !url.isEmpty else { continue }
+            guard seenURLs.insert(url).inserted else { continue }
+            if let itemData = try? JSONSerialization.data(withJSONObject: dict) {
+                rawMap[url] = itemData
+                if let source = try? JSONDecoder.appDecoder.decode(ReaderServerBookSource.self, from: itemData) {
+                    decodedSources.append(source)
+                    continue
+                }
+            }
+            let name = (dict["bookSourceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let group = dict["bookSourceGroup"] as? String
+            let enabled = dict["enabled"] as? Bool
+            let customOrder = (dict["customOrder"] as? NSNumber)?.intValue
+            decodedSources.append(
+                ReaderServerBookSource(
+                    bookSourceUrl: url,
+                    bookSourceName: (name?.isEmpty == false ? name! : url),
+                    bookSourceGroup: group,
+                    enabled: enabled,
+                    customOrder: customOrder
+                )
+            )
+        }
+
+        return (decodedSources, rawMap)
+    }
+
+    // MARK: - Private Network & Fallback Layer
+
+    private func checkReaderServerReachability(_ connection: NASConnection) async -> Bool {
+        let candidates = candidateBaseURLs(for: connection)
+        for baseURL in candidates {
+            var request = URLRequest(url: baseURL, timeoutInterval: 3.5)
+            request.httpMethod = "GET"
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.setValue("Mozilla/5.0 YuanYue", forHTTPHeaderField: "User-Agent")
+            if let auth = readerServerAuthHeader(for: connection) {
+                request.setValue(auth, forHTTPHeaderField: "Authorization")
+            }
+            do {
+                let (_, response) = try await readerSession.data(for: request)
+                guard let http = response as? HTTPURLResponse else { continue }
+                if (200..<500).contains(http.statusCode) {
+                    markActiveBaseURL(baseURL, for: connection)
+                    return true
+                }
+            } catch {
+                if Task.isCancelled { return false }
+                continue
+            }
+        }
+        return false
+    }
+
     private func pushProgress(_ book: Book, toReaderServer connection: NASConnection) async throws {
-        guard let url = URL(string: "reader3/saveBookProgress", relativeTo: connection.baseURL)?.absoluteURL,
-              book.chapters.indices.contains(book.progress.chapterIndex) else {
+        guard book.chapters.indices.contains(book.progress.chapterIndex) else {
             throw AppServiceError.invalidResponse
         }
 
@@ -340,23 +1189,17 @@ extension AppStore {
         let route = try await resolveReaderServerRoute(for: book, connection: connection)
         let serverIndex = try matchedReaderServerIndex(for: book.chapters[book.progress.chapterIndex], route: route)
 
-        var request = URLRequest(url: url, timeoutInterval: 5)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Mozilla/5.0 YuanYue", forHTTPHeaderField: "User-Agent")
-        if let auth = readerServerAuthHeader(for: connection) {
-            request.setValue(auth, forHTTPHeaderField: "Authorization")
-        }
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+        let bodyData = try JSONSerialization.data(withJSONObject: [
             "url": route.book.bookUrl,
             "index": serverIndex
         ])
-
-        let (data, response) = try await readerSession.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw AppServiceError.invalidResponse
-        }
+        let (data, _, _) = try await readerServerData(
+            path: "reader3/saveBookProgress",
+            method: "POST",
+            bodyData: bodyData,
+            timeout: 5,
+            connection: connection
+        )
         if let envelope = try? JSONDecoder.appDecoder.decode(ReaderServerStatusEnvelope.self, from: data),
            !envelope.isSuccess {
             throw AppServiceError.invalidResponse
@@ -370,44 +1213,196 @@ extension AppStore {
         return "Basic \(data.base64EncodedString())"
     }
 
-    private func readerServerGET<T: Decodable>(_ path: String, connection: NASConnection) async throws -> T {
-        guard let url = URL(string: path, relativeTo: connection.baseURL)?.absoluteURL else {
+    private func readerServerData(
+        path: String,
+        queryParameters: [(String, String)] = [],
+        method: String,
+        bodyData: Data? = nil,
+        timeout: TimeInterval,
+        connection: NASConnection
+    ) async throws -> (Data, HTTPURLResponse, URL) {
+        let candidates = candidateBaseURLs(for: connection)
+        guard !candidates.isEmpty else {
             throw AppServiceError.invalidResponse
         }
-        var request = URLRequest(url: url, timeoutInterval: 8)
-        request.httpMethod = "GET"
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Mozilla/5.0 YuanYue", forHTTPHeaderField: "User-Agent")
-        if let auth = readerServerAuthHeader(for: connection) {
-            request.setValue(auth, forHTTPHeaderField: "Authorization")
+
+        var lastError: Error = AppServiceError.invalidResponse
+        for (offset, baseURL) in candidates.enumerated() {
+            try Task.checkCancellation()
+            guard let url = ReaderServerQueryEncoding.makeURL(baseURL: baseURL, path: path, queryParameters: queryParameters) else {
+                lastError = AppServiceError.invalidResponse
+                continue
+            }
+            let hasMore = offset < candidates.count - 1
+            let effectiveTimeout = hasMore ? min(timeout, 6) : timeout
+
+            var request = URLRequest(url: url, timeoutInterval: effectiveTimeout)
+            request.httpMethod = method
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            if bodyData != nil {
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = bodyData
+            }
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("Mozilla/5.0 YuanYue", forHTTPHeaderField: "User-Agent")
+            if let auth = readerServerAuthHeader(for: connection) {
+                request.setValue(auth, forHTTPHeaderField: "Authorization")
+            }
+
+            do {
+                let (data, response) = try await readerSession.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    lastError = AppServiceError.invalidResponse
+                    if hasMore { continue }
+                    throw lastError
+                }
+                if (200..<300).contains(http.statusCode) {
+                    markActiveBaseURL(baseURL, for: connection)
+                    return (data, http, baseURL)
+                }
+                lastError = AppServiceError.invalidResponse
+                if hasMore && [502, 503, 504].contains(http.statusCode) {
+                    continue
+                }
+                throw lastError
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw error
+                }
+                lastError = error
+                if hasMore && shouldFallbackToNextBaseURL(after: error) {
+                    continue
+                }
+                throw error
+            }
         }
-        let (data, response) = try await readerSession.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw AppServiceError.invalidResponse
-        }
+        throw lastError
+    }
+
+    private func readerServerGET<T: Decodable>(
+        _ path: String,
+        queryParameters: [(String, String)] = [],
+        timeout: TimeInterval = 8,
+        connection: NASConnection
+    ) async throws -> T {
+        let (data, _, _) = try await readerServerData(
+            path: path,
+            queryParameters: queryParameters,
+            method: "GET",
+            timeout: timeout,
+            connection: connection
+        )
         return try JSONDecoder.appDecoder.decode(T.self, from: data)
     }
 
-    private func readerServerPOST<T: Decodable>(_ path: String, body: [String: Any], connection: NASConnection) async throws -> T {
-        guard let url = URL(string: path, relativeTo: connection.baseURL)?.absoluteURL else {
-            throw AppServiceError.invalidResponse
-        }
-        var request = URLRequest(url: url, timeoutInterval: 20)
-        request.httpMethod = "POST"
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Mozilla/5.0 YuanYue", forHTTPHeaderField: "User-Agent")
-        if let auth = readerServerAuthHeader(for: connection) {
-            request.setValue(auth, forHTTPHeaderField: "Authorization")
-        }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await readerSession.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw AppServiceError.invalidResponse
-        }
+    private func readerServerPOST<T: Decodable>(
+        _ path: String,
+        body: [String: Any],
+        timeout: TimeInterval = 20,
+        connection: NASConnection
+    ) async throws -> T {
+        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        return try await readerServerPOSTData(path, bodyData: bodyData, timeout: timeout, connection: connection)
+    }
+
+    private func readerServerPOSTData<T: Decodable>(
+        _ path: String,
+        bodyData: Data,
+        timeout: TimeInterval = 20,
+        connection: NASConnection
+    ) async throws -> T {
+        let (data, _, _) = try await readerServerData(
+            path: path,
+            method: "POST",
+            bodyData: bodyData,
+            timeout: timeout,
+            connection: connection
+        )
         return try JSONDecoder.appDecoder.decode(T.self, from: data)
+    }
+
+    private func shouldFallbackToNextBaseURL(after error: Error) -> Bool {
+        Self.isFallbackWorthyError(error)
+    }
+
+    private nonisolated static func isFallbackWorthyError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            return urlError.code != .cancelled
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return nsError.code != NSURLErrorCancelled
+        }
+        return false
+    }
+
+    private func resolvedWebDAVPath(baseURL: URL, defaultPath: String?) -> URL {
+        guard let rawPath = defaultPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPath.isEmpty, rawPath != "/" else {
+            return baseURL
+        }
+        let cleanSegment = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleanSegment.isEmpty else { return baseURL }
+        let baseNormalized = baseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if baseNormalized == cleanSegment || baseNormalized.hasSuffix("/" + cleanSegment) {
+            return baseURL
+        }
+        var target = baseURL
+        for component in cleanSegment.split(separator: "/").map(String.init) {
+            target = target.appending(path: component, directoryHint: .isDirectory)
+        }
+        return target
+    }
+
+    private func rebasedWebDAVURL(_ url: URL, in connection: NASConnection, to candidateBase: URL) -> URL {
+        guard let targetComponents = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let candidateComponents = URLComponents(url: candidateBase, resolvingAgainstBaseURL: true) else {
+            return url
+        }
+        let sameOrigin = targetComponents.scheme?.lowercased() == candidateComponents.scheme?.lowercased()
+            && targetComponents.host?.lowercased() == candidateComponents.host?.lowercased()
+            && targetComponents.port == candidateComponents.port
+        if sameOrigin {
+            return url
+        }
+
+        let knownBases = [connection.baseURL, connection.fallbackURL].compactMap { $0 }
+        let matchedOriginBase = knownBases.first { base in
+            guard let comps = URLComponents(url: base, resolvingAgainstBaseURL: true) else { return false }
+            return comps.scheme?.lowercased() == targetComponents.scheme?.lowercased()
+                && comps.host?.lowercased() == targetComponents.host?.lowercased()
+                && comps.port == targetComponents.port
+        }
+
+        let relativeSuffix: String
+        if let originBase = matchedOriginBase,
+           let originComponents = URLComponents(url: originBase, resolvingAgainstBaseURL: true) {
+            let originPath = originComponents.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let currentPath = targetComponents.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if originPath.isEmpty {
+                relativeSuffix = currentPath
+            } else if currentPath == originPath {
+                relativeSuffix = ""
+            } else if currentPath.hasPrefix(originPath + "/") {
+                relativeSuffix = String(currentPath.dropFirst(originPath.count + 1))
+            } else {
+                relativeSuffix = currentPath
+            }
+        } else {
+            relativeSuffix = targetComponents.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+
+        var rebased = candidateComponents
+        let basePath = candidateComponents.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let trailingSlash = url.absoluteString.hasSuffix("/")
+        let combinedParts = [basePath, relativeSuffix].filter { !$0.isEmpty }
+        if combinedParts.isEmpty {
+            rebased.path = "/"
+        } else {
+            rebased.path = "/" + combinedParts.joined(separator: "/") + (trailingSlash ? "/" : "")
+        }
+        rebased.query = targetComponents.query
+        return rebased.url ?? candidateBase
     }
 
     private func readerServerChapters(for book: ReaderServerShelfBook, connection: NASConnection, refresh: Bool = false) async throws -> [ReaderServerChapter] {
@@ -566,7 +1561,7 @@ extension AppStore {
     private func readerServerCoverURL(for book: ReaderServerShelfBook, connection: NASConnection) async -> URL? {
         guard let rawCover = book.coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawCover.isEmpty,
-              let remoteURL = URL(string: rawCover, relativeTo: connection.baseURL)?.absoluteURL else {
+              let remoteURL = URL(string: rawCover, relativeTo: activeBaseURL(for: connection))?.absoluteURL else {
             return nil
         }
         return await cacheRemoteCover(remoteURL, fallback: remoteURL)
