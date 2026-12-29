@@ -100,11 +100,8 @@ struct ComicReaderView: View {
                 }
             }
         }
-        .preferredColorScheme(["#161719", "#1B1D1F"].contains(store.readerTheme.backgroundHex.uppercased()) ? .dark : .light)
-        .readerHUDAutoHide(interaction: interaction, enabled: showsTools && !isScrubbing && !catalog) {
-            showsTools = false
-            showsScrubber = false
-        }
+        .preferredColorScheme(ReaderNightModeToggle.isDark(store.readerTheme) ? .dark : .light)
+        .readerKeepScreenAwake(store.readerTheme.effectiveKeepScreenAwake)
         .task(id: book.resolvedLocalURL) { await open() }
         .sheet(isPresented: $catalog) {
             if let images {
@@ -129,60 +126,82 @@ struct ComicReaderView: View {
         let overlay = ReaderOverlayLayout(size: toolsFrame.size, trailingSafeArea: geo.safeAreaInsets.trailing,
                                           topSafeArea: geo.safeAreaInsets.top, bottomSafeArea: geo.safeAreaInsets.bottom)
         let rail = overlay.usesSystemRail ? overlay.trailingSafeArea : 0
-        if options.mode == .scroll {
-            ComicStrip(images: images, viewport: pane.size, start: ComicPosition(offset: Double(page) + inside, count: images.count),
-                       toggle: toggleTools, record: record)
-                .id(jumpID)
-                .id([pane.width, pane.height])
-                .frame(width: pane.width, height: pane.height)
-                .position(x: pane.midX, y: pane.midY)
-        } else {
-            let visible = ComicPosition.pages(at: page, count: images.count, spread: spread, rightToLeft: options.rightToLeft)
-            ComicSpread(images: images, pages: visible, layout: layout, toggle: toggleTools) { direction in
-                let step = options.rightToLeft ? -direction : direction
-                if let next = PDFPageTurn.destination(from: page, step: step, count: images.count, spread: spread) {
-                    showsTools = false
-                    showsScrubber = false
-                    jump(to: next)
+        ZStack {
+            if options.mode == .scroll {
+                ComicStrip(images: images, viewport: pane.size, start: ComicPosition(offset: Double(page) + inside, count: images.count),
+                           toggle: toggleTools, record: record)
+                    .id(jumpID)
+                    .id([pane.width, pane.height])
+                    .frame(width: pane.width, height: pane.height)
+                    .position(x: pane.midX, y: pane.midY)
+            } else {
+                let visible = ComicPosition.pages(at: page, count: images.count, spread: spread, rightToLeft: options.rightToLeft)
+                ComicSpread(images: images, pages: visible, layout: layout, toggle: toggleTools) { direction in
+                    let step = options.rightToLeft ? -direction : direction
+                    if let next = PDFPageTurn.destination(from: page, step: step, count: images.count, spread: spread) {
+                        showsTools = false
+                        showsScrubber = false
+                        jump(to: next)
+                    }
+                }
+                .id(visible)
+                .id([size.width, size.height])
+                .onChange(of: visible, initial: true) { _, pages in
+                    if pages.count == 2, pages.contains(images.count - 1) {
+                        record(page, 0, true)
+                    }
                 }
             }
-            .id(visible)
-            .id([size.width, size.height])
-            .onChange(of: visible, initial: true) { _, pages in
-                if pages.count == 2, pages.contains(images.count - 1) {
-                    record(page, 0, true)
+            if showsTools {
+                if overlay.usesSystemRail && !showsScrubber {
+                    Text("\(page + 1) / \(images.count)  ·  \(modeLabel)")
+                        .font(.footnote.monospacedDigit().weight(.medium))
+                        .padding(.vertical, 7).padding(.horizontal, 14)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.bottom, 12).allowsHitTesting(false)
+                        .frame(width: pane.width, height: pane.height, alignment: .bottom)
+                        .position(x: pane.midX, y: pane.midY)
                 }
+                ReaderOverlayViews(layout: overlay, title: book.title, index: page, count: images.count,
+                    isPDF: true, itemTitle: { index in
+                        let chapter = PDFReaderView.chapterIndex(for: index, chapters: book.chapters)
+                        return book.chapters.indices.contains(chapter) ? book.chapters[chapter].title : ""
+                    }, mode: options.mode, showsScrubber: $showsScrubber, isScrubbing: $isScrubbing,
+                    interact: resetTimer, close: close, catalog: { catalog = true },
+                    toggleMode: {
+                        options.mode = options.mode == .paged ? .scroll : .paged
+                        saveOptions()
+                    }, style: {
+                        options.rightToLeft.toggle()
+                        saveOptions()
+                    }, jump: jump, hasCatalog: images.count > 0, comic: options, comicProgress: progress,
+                    toggleSpread: wide ? {
+                        options.doublePage.toggle()
+                        saveOptions()
+                    } : nil,
+                    isNightMode: ReaderNightModeToggle.isDark(store.readerTheme),
+                    toggleNightMode: toggleNightMode)
+                    .frame(width: toolsFrame.width + rail, height: toolsFrame.height)
+                    .position(x: toolsFrame.midX + rail / 2, y: toolsFrame.midY)
             }
         }
-        if showsTools {
-            if !showsScrubber {
-                Text("\(page + 1) / \(images.count)  ·  \(modeLabel)")
-                    .font(.footnote.monospacedDigit().weight(.medium))
-                    .padding(.vertical, 7).padding(.horizontal, 14)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 12).allowsHitTesting(false)
-                    .frame(width: pane.width, height: pane.height, alignment: .bottom)
-                    .position(x: pane.midX, y: pane.midY)
+        .readerHUDAutoHide(interaction: interaction,
+                           enabled: overlay.usesSystemRail && showsTools && !isScrubbing && !catalog) {
+            showsTools = false
+            showsScrubber = false
+        }
+        .volumeKeyPageTurn(
+            enabled: store.readerTheme.effectiveVolumeKeyPageTurn
+                && options.mode == .paged
+                && !catalog
+                && !isScrubbing,
+            invertDirection: store.readerTheme.effectiveInvertVolumeKeyDirection
+        ) { delta in
+            if let next = PDFPageTurn.destination(from: page, step: delta, count: images.count, spread: spread) {
+                showsTools = false
+                showsScrubber = false
+                jump(to: next)
             }
-            ReaderOverlayViews(layout: overlay, title: book.title, index: page, count: images.count,
-                isPDF: true, itemTitle: { index in
-                    let chapter = PDFReaderView.chapterIndex(for: index, chapters: book.chapters)
-                    return book.chapters.indices.contains(chapter) ? book.chapters[chapter].title : ""
-                }, mode: options.mode, showsScrubber: $showsScrubber, isScrubbing: $isScrubbing,
-                interact: resetTimer, close: close, catalog: { catalog = true },
-                toggleMode: {
-                    options.mode = options.mode == .paged ? .scroll : .paged
-                    saveOptions()
-                }, style: {
-                    options.rightToLeft.toggle()
-                    saveOptions()
-                }, jump: jump, hasCatalog: images.count > 0, comic: options, comicProgress: progress,
-                toggleSpread: wide ? {
-                    options.doublePage.toggle()
-                    saveOptions()
-                } : nil)
-                .frame(width: toolsFrame.width + rail, height: toolsFrame.height)
-                .position(x: toolsFrame.midX + rail / 2, y: toolsFrame.midY)
         }
     }
 
@@ -220,6 +239,11 @@ struct ComicReaderView: View {
             showsTools.toggle()
             if !showsTools { showsScrubber = false }
         }
+    }
+
+    private func toggleNightMode() {
+        ReaderNightModeToggle.toggle(in: &store.readerTheme)
+        store.saveMetadata()
     }
 
     private func saveOptions() {

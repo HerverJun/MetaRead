@@ -61,64 +61,90 @@ struct PDFReaderView: View {
             let spread = layout.isSpread && geo.size.width > geo.size.height
             let fullVerticalHeight = size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom
             ZStack(alignment: .topLeading) {
-                Color(hex: canvasHex).ignoresSafeArea()
-                if let document {
-                    let baseRegion = spread || geo.readerDivisions.isEmpty ? CGRect(origin: .zero, size: size) : layout.left
-                    let region = CGRect(
-                        x: baseRegion.minX,
-                        y: baseRegion.minY - geo.safeAreaInsets.top,
-                        width: baseRegion.width,
-                        height: max(baseRegion.height, fullVerticalHeight)
-                    )
-                    NativePDF(document: document, mode: theme.readingMode, spread: spread,
-                              paper: canvasHex,
-                              verticalPadding: (top: max(6, geo.safeAreaInsets.top * 0.45),
-                                                bottom: max(6, geo.safeAreaInsets.bottom * 0.45)),
-                              request: jump, currentPage: page, changed: { index in if !bilingual { record(index) } },
-                              turnSpread: { turn($0, spread: true) },
-                              explain: { selection, point in
-                                  let origin = geo.frame(in: .global).origin
-                                  presentFormula(selection, CGPoint(x: point.x + region.minX + origin.x,
-                                                                    y: point.y + region.minY + origin.y))
-                              })
-                        #if os(iOS)
-                        // Replacing a live PDFKit page controller can re-enter SwiftUI's focus update.
-                        .id(theme.readingMode == .paged && !spread)
-                        #endif
-                        .frame(width: region.width, height: region.height)
-                        .simultaneousGesture(SpatialTapGesture().onEnded { tap in
-                            if abs(tap.location.x - region.width / 2) < region.width * 0.25 {
-                                setHUDVisible(!showsHUD)
-                            } else if theme.readingMode == .paged {
-                                let direction = tap.location.x < region.width / 2 ? -1 : 1
-                                turn(direction, spread: spread)
+                ZStack(alignment: .topLeading) {
+                    Color(hex: canvasHex).ignoresSafeArea()
+                    if let document {
+                        let baseRegion = spread || geo.readerDivisions.isEmpty ? CGRect(origin: .zero, size: size) : layout.left
+                        let region = CGRect(
+                            x: baseRegion.minX,
+                            y: baseRegion.minY - geo.safeAreaInsets.top,
+                            width: baseRegion.width,
+                            height: max(baseRegion.height, fullVerticalHeight)
+                        )
+                        NativePDF(document: document, mode: theme.readingMode, spread: spread,
+                                  paper: canvasHex,
+                                  verticalPadding: (top: max(6, geo.safeAreaInsets.top * 0.45),
+                                                    bottom: max(6, geo.safeAreaInsets.bottom * 0.45)),
+                                  request: jump, currentPage: page, changed: { index in if !bilingual { record(index) } },
+                                  turnSpread: { turn($0, spread: true) },
+                                  explain: { selection, point in
+                                      let origin = geo.frame(in: .global).origin
+                                      presentFormula(selection, CGPoint(x: point.x + region.minX + origin.x,
+                                                                        y: point.y + region.minY + origin.y))
+                                  })
+                            #if os(iOS)
+                            // Replacing a live PDFKit page controller can re-enter SwiftUI's focus update.
+                            .id(theme.readingMode == .paged && !spread)
+                            #endif
+                            .frame(width: region.width, height: region.height)
+                            .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                                if abs(tap.location.x - region.width / 2) < region.width * 0.25 {
+                                    setHUDVisible(!showsHUD)
+                                } else if theme.readingMode == .paged {
+                                    let direction = tap.location.x < region.width / 2 ? -1 : 1
+                                    turn(direction, spread: spread)
+                                }
+                            })
+                            .position(x: region.midX, y: region.midY)
+                            .accessibilityAction(named: "显示阅读工具") { setHUDVisible(true) }
+                    } else if attemptedOpen {
+                        VStack(spacing: 16) {
+                            EmptyStateView(systemImage: "doc.questionmark", title: "无法打开 PDF",
+                                           subtitle: "本地原文件缺失或无法读取，请重新导入。")
+                            Button(action: close) {
+                                Label("返回书架", systemImage: "chevron.backward")
+                                    .frame(minHeight: 44)
                             }
-                        })
-                        .position(x: region.midX, y: region.midY)
-                        .accessibilityAction(named: "显示阅读工具") { setHUDVisible(true) }
-                    if showsHUD {
-                        ReaderOverlayViews(layout: overlay, title: book.title, index: page, count: document.pageCount,
-                                           isPDF: true, itemTitle: { target in
-                                               let chapter = Self.chapterIndex(for: target, chapters: book.chapters)
-                                               return book.chapters.indices.contains(chapter) ? book.chapters[chapter].title : ""
-                                           }, mode: theme.readingMode, showsScrubber: $showsScrubber, isScrubbing: $isScrubbing,
-                                           interact: resetHUDTimer, close: close, catalog: { catalog = true },
-                                           toggleMode: toggleMode, style: { style = true }, jump: go,
-                                           hasCatalog: !book.chapters.isEmpty, bilingualPDF: openBilingual)
-                    }
-                } else if attemptedOpen {
-                    VStack(spacing: 16) {
-                        EmptyStateView(systemImage: "doc.questionmark", title: "无法打开 PDF",
-                                       subtitle: "本地原文件缺失或无法读取，请重新导入。")
-                        Button(action: close) {
-                            Label("返回书架", systemImage: "chevron.backward")
-                                .frame(minHeight: 44)
-                        }
-                        .buttonStyle(.bordered)
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+                            .buttonStyle(.bordered)
+                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+                }
+                .ignoresSafeArea(.container, edges: overlay.usesSystemRail ? [.top, .bottom, .trailing] : [.top, .bottom])
+
+                if let document, showsHUD {
+                    ReaderOverlayViews(layout: overlay, title: book.title, index: page, count: document.pageCount,
+                                       isPDF: true, itemTitle: { target in
+                                           let chapter = Self.chapterIndex(for: target, chapters: book.chapters)
+                                           return book.chapters.indices.contains(chapter) ? book.chapters[chapter].title : ""
+                                       }, mode: theme.readingMode, showsScrubber: $showsScrubber, isScrubbing: $isScrubbing,
+                                       interact: resetHUDTimer, close: close, catalog: { catalog = true },
+                                       toggleMode: toggleMode, style: { style = true }, jump: go,
+                                       hasCatalog: !book.chapters.isEmpty, bilingualPDF: openBilingual,
+                                       isNightMode: ReaderNightModeToggle.isDark(theme),
+                                       toggleNightMode: toggleNightMode)
+                }
             }
-            .ignoresSafeArea(.container, edges: overlay.usesSystemRail ? [.top, .bottom, .trailing] : [.top, .bottom])
+            .ignoresSafeArea(.container, edges: overlay.usesSystemRail ? .trailing : [])
+            .readerHUDAutoHide(interaction: hudInteractionToken,
+                               enabled: overlay.usesSystemRail && showsHUD && document != nil
+                                   && !catalog && !style && !isScrubbing) {
+                showsHUD = false
+                showsScrubber = false
+            }
+            .volumeKeyPageTurn(
+                enabled: theme.effectiveVolumeKeyPageTurn
+                    && theme.readingMode == .paged
+                    && document != nil
+                    && !bilingual
+                    && formula == nil
+                    && !catalog
+                    && !style
+                    && !assistantSettings
+                    && !isScrubbing,
+                invertDirection: theme.effectiveInvertVolumeKeyDirection
+            ) { delta in
+                turn(delta, spread: spread)
+            }
         }
     }
 
@@ -142,12 +168,8 @@ struct PDFReaderView: View {
             }
         }
         .modifier(PDFFormulaPresentation(note: $formula))
-        .readerHUDAutoHide(interaction: hudInteractionToken,
-                           enabled: showsHUD && document != nil && !catalog && !style && !isScrubbing) {
-            showsHUD = false
-            showsScrubber = false
-        }
-        .preferredColorScheme(["#161719", "#1B1D1F"].contains(store.readerTheme.backgroundHex.uppercased()) ? .dark : nil)
+        .readerKeepScreenAwake(store.readerTheme.effectiveKeepScreenAwake)
+        .preferredColorScheme(ReaderNightModeToggle.isDark(store.readerTheme) ? .dark : nil)
         .task(id: book.resolvedLocalURL) {
             formula?.cancel()
             formula = nil
@@ -230,6 +252,11 @@ struct PDFReaderView: View {
 
     private func toggleMode() {
         store.readerTheme.readingMode = store.readerTheme.readingMode == .paged ? .scroll : .paged
+        store.saveMetadata()
+    }
+
+    private func toggleNightMode() {
+        ReaderNightModeToggle.toggle(in: &store.readerTheme)
         store.saveMetadata()
     }
 

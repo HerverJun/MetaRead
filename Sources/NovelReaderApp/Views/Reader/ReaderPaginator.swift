@@ -1,15 +1,27 @@
 import Foundation
 import CoreText
 
-struct ReaderPageSlice {
+struct ReaderPageSlice: @unchecked Sendable {
     let nsRange: NSRange
     var isFirstPage: Bool { nsRange.location == 0 }
     let text: NSAttributedString
+    let frame: CTFrame?
+
+    init(nsRange: NSRange, text: NSAttributedString, frame: CTFrame? = nil) {
+        self.nsRange = nsRange
+        self.text = text
+        self.frame = frame
+    }
 }
 
 final class ReaderPagination: @unchecked Sendable {
     let pages: [ReaderPageSlice]
-    init(_ pages: [ReaderPageSlice]) { self.pages = pages }
+    let framesetter: CTFramesetter?
+
+    init(_ pages: [ReaderPageSlice], framesetter: CTFramesetter? = nil) {
+        self.pages = pages
+        self.framesetter = framesetter
+    }
 
     func pageIndex(anchorLocation: Int) -> Int {
         var low = 0, high = pages.count
@@ -30,8 +42,14 @@ final class ReaderPaginator: @unchecked Sendable {
     }
     private let cache = NSCache<ReaderCacheKey<Key>, ReaderPagination>()
     private init() {
-        cache.countLimit = 16
-        cache.totalCostLimit = 24 * 1024 * 1024
+        cache.countLimit = 24
+        cache.totalCostLimit = 36 * 1024 * 1024
+    }
+
+    func cachedPagination(for document: ReaderDocument, pageSize: CGSize) -> ReaderPagination? {
+        guard pageSize.width > 0, pageSize.height > 0 else { return nil }
+        let key = ReaderCacheKey(Key(document: document.id, width: pageSize.width, height: pageSize.height))
+        return cache.object(forKey: key)
     }
 
     func paginate(_ document: ReaderDocument, pageSize: CGSize) -> ReaderPagination {
@@ -49,10 +67,12 @@ final class ReaderPaginator: @unchecked Sendable {
             // A transient zero-height/tiny viewport cannot fit even one line. Retry on resize.
             guard visible.length > 0 else { return ReaderPagination([]) }
             let range = NSRange(location: offset, length: visible.length)
-            slices.append(ReaderPageSlice(nsRange: range, text: document.text.attributedSubstring(from: range)))
+            slices.append(ReaderPageSlice(nsRange: range,
+                                          text: document.text.attributedSubstring(from: range),
+                                          frame: frame))
             offset = NSMaxRange(range)
         }
-        let result = ReaderPagination(slices)
+        let result = ReaderPagination(slices, framesetter: setter)
         cache.setObject(result, forKey: key, cost: document.text.length * 24)
         return result
     }
