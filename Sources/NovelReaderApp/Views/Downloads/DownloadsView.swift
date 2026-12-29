@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DownloadsView: View {
     @EnvironmentObject private var store: AppStore
+    var embeddedInNavigationStack: Bool = false
 
     private var runningCount: Int {
         store.downloads.filter { $0.state == .running }.count
@@ -12,50 +13,71 @@ struct DownloadsView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            AppScreen {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
+        if embeddedInNavigationStack {
+            content
+                .navigationTitle("下载与缓存")
+        } else {
+            NavigationStack {
+                content
+            }
+        }
+    }
+
+    private var content: some View {
+        AppScreen {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if !embeddedInNavigationStack {
                         PageHeader(title: "下载", subtitle: store.downloads.isEmpty ? "没有下载任务" : "共 \(store.downloads.count) 个任务")
                             .padding(.top, 18)
+                    }
 
-                        HStack(spacing: 18) {
-                            Text("进行中 \(runningCount)")
-                            Text("失败 \(failedCount)")
-                        }.font(.subheadline).foregroundStyle(.secondary)
+                    HStack(spacing: 18) {
+                        if embeddedInNavigationStack {
+                            Text(store.downloads.isEmpty ? "暂无任务" : "共 \(store.downloads.count) 个任务")
+                        }
+                        Text("进行中 \(runningCount)")
+                        Text("失败 \(failedCount)")
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(AppTheme.mutedInk)
+                    .padding(.top, embeddedInNavigationStack ? 12 : 0)
 
-                        if store.downloads.isEmpty {
-                            ContentUnavailableView("没有下载任务", systemImage: "arrow.down.circle")
-                                .frame(minHeight: 360)
-                        } else {
-                            LazyVStack(spacing: 10) {
-                                ForEach(store.downloads) { task in
-                                    DownloadTaskRow(task: task)
-                                        .environmentObject(store)
-                                }
+                    if store.downloads.isEmpty {
+                        EmptyStateView(
+                            systemImage: "arrow.down.circle",
+                            title: "没有下载任务",
+                            subtitle: "缓存章节或从 NAS 下载的图书会显示在这里"
+                        )
+                        .frame(minHeight: 340)
+                    } else {
+                        LazyVStack(spacing: 10) {
+                            ForEach(store.downloads) { task in
+                                DownloadTaskRow(task: task)
+                                    .environmentObject(store)
                             }
                         }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 28)
                 }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 28)
             }
-            .platformInlineNavigationTitle()
-            .toolbar {
-                ToolbarItemGroup {
-                    Button {
-                        store.startQueuedDownloads()
-                    } label: {
-                        Label("开始", systemImage: "play.fill")
-                    }
-
-                    Button {
-                        store.clearFinishedDownloads()
-                    } label: {
-                        Label("清理", systemImage: "checkmark.circle")
-                    }
-                    .disabled(!store.downloads.contains { $0.state == .finished && $0.localURL == nil })
+        }
+        .platformInlineNavigationTitle()
+        .toolbar {
+            ToolbarItemGroup {
+                Button {
+                    store.startQueuedDownloads()
+                } label: {
+                    Label("开始", systemImage: "play.fill")
                 }
+
+                Button {
+                    store.clearFinishedDownloads()
+                } label: {
+                    Label("清理", systemImage: "checkmark.circle")
+                }
+                .disabled(!store.downloads.contains { $0.state == .finished && $0.localURL == nil })
             }
         }
     }
@@ -74,18 +96,23 @@ struct DownloadTaskRow: View {
                     HStack {
                         Text(task.title)
                             .font(.headline)
+                            .foregroundStyle(AppTheme.ink)
                             .lineLimit(1)
                         Spacer()
                         StatusBadge(title: task.state.title, color: task.state.tint)
                     }
                     Text("\(task.sourceName) · \(task.message)")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppTheme.mutedInk)
                         .lineLimit(2)
                     HStack(spacing: 6) {
-                        Text(task.novelRequest?.target.title ?? task.kind.title).font(.caption).foregroundStyle(.secondary)
+                        Text(task.novelRequest?.target.title ?? task.kind.title)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.mutedInk)
                         if let chapterIndex = task.chapterIndex {
-                            Text("第 \(chapterIndex + 1) 章").font(.caption).foregroundStyle(.secondary)
+                            Text("第 \(chapterIndex + 1) 章")
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.mutedInk)
                         }
                     }
                 }
@@ -123,9 +150,10 @@ struct DownloadTaskRow: View {
                 Spacer()
                 Text(task.progress.formatted(.percent.precision(.fractionLength(0))))
                     .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.mutedInk)
             }
             .font(.caption)
+            .tint(AppTheme.accent)
         }
         .padding(14)
         .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))

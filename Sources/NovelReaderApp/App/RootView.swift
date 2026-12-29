@@ -2,8 +2,8 @@ import SwiftUI
 
 enum AppSection: String, CaseIterable, Identifiable {
     case shelf
-    case discover
     case nas
+    case discover
     case downloads
     case settings
 
@@ -12,8 +12,8 @@ enum AppSection: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .shelf:     "书架"
-        case .discover:  "搜索"
-        case .nas:       "服务"
+        case .nas:       "NAS"
+        case .discover:  "书源"
         case .downloads: "下载"
         case .settings:  "设置"
         }
@@ -22,8 +22,8 @@ enum AppSection: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .shelf:     "books.vertical"
-        case .discover:  "magnifyingglass"
         case .nas:       "externaldrive.connected.to.line.below"
+        case .discover:  "magnifyingglass"
         case .downloads: "arrow.down.circle"
         case .settings:  "gearshape"
         }
@@ -53,7 +53,7 @@ struct RootView: View {
                 Task { try? await store.flushScheduledSave() }
             }
         }
-        .preferredColorScheme(.light)
+        .preferredColorScheme(store.readerTheme.appearanceMode.colorScheme)
         .onAppear {
             isStartupAnimating = true
         }
@@ -67,6 +67,7 @@ struct RootView: View {
         .sheet(isPresented: $store.showServerSetup) {
             ServerSetupGuideView()
                 .environmentObject(store)
+                .preferredColorScheme(store.readerTheme.appearanceMode.colorScheme)
                 .interactiveDismissDisabled(store.needsServerSetup)
         }
     }
@@ -95,28 +96,34 @@ private struct iOSLayout: View {
         TabView(selection: $selection) {
             ShelfView()
                 .environmentObject(store)
-                .tabItem { Label(AppSection.shelf.title,     systemImage: AppSection.shelf.icon) }
+                .toolbarBackground(AppTheme.surface, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
+                .tabItem { Label(AppSection.shelf.title, systemImage: AppSection.shelf.icon) }
                 .tag(AppSection.shelf)
 
-            DiscoverView()
+            NASView()
                 .environmentObject(store)
-                .tabItem { Label(AppSection.discover.title,  systemImage: AppSection.discover.icon) }
-                .tag(AppSection.discover)
+                .toolbarBackground(AppTheme.surface, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
+                .tabItem { Label(AppSection.nas.title, systemImage: AppSection.nas.icon) }
+                .tag(AppSection.nas)
 
-            DownloadsView()
+            UnifiedSourceView()
                 .environmentObject(store)
-                .tabItem { Label(AppSection.downloads.title, systemImage: AppSection.downloads.icon) }
-                .tag(AppSection.downloads)
+                .toolbarBackground(AppTheme.surface, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
+                .tabItem { Label(AppSection.discover.title, systemImage: AppSection.discover.icon) }
+                .tag(AppSection.discover)
 
             SettingsView()
                 .environmentObject(store)
-                .tabItem { Label(AppSection.settings.title,  systemImage: AppSection.settings.icon) }
+                .toolbarBackground(AppTheme.surface, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
+                .tabItem { Label(AppSection.settings.title, systemImage: AppSection.settings.icon) }
                 .tag(AppSection.settings)
         }
         .tint(AppTheme.accent)
         .background(AppTheme.background.ignoresSafeArea())
-        .toolbarBackground(AppTheme.surface, for: .tabBar)
-        .toolbarBackground(.visible, for: .tabBar)
     }
 }
 #endif
@@ -142,8 +149,8 @@ private struct WorkspaceLayout: View {
         } detail: {
             switch selection ?? .shelf {
             case .shelf:     ShelfView().environmentObject(store)
-            case .discover:  DiscoverView().environmentObject(store)
             case .nas:       NASView().environmentObject(store)
+            case .discover:  UnifiedSourceView().environmentObject(store)
             case .downloads: DownloadsView().environmentObject(store)
             case .settings:  SettingsView().environmentObject(store)
             }
@@ -235,6 +242,7 @@ struct ServerSetupGuideView: View {
                                     SecureField("可留空", text: $password)
                                         .textFieldStyle(.plain)
                                         .font(.subheadline)
+                                        .foregroundStyle(AppTheme.ink)
                                 }
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
@@ -250,7 +258,7 @@ struct ServerSetupGuideView: View {
                             case .failure(let msg):
                                 Label(msg, systemImage: "exclamationmark.triangle.fill")
                                     .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(AppTheme.destructive)
                             }
                         }
 
@@ -289,10 +297,11 @@ struct ServerSetupGuideView: View {
                     .padding(.bottom, 32)
                 }
             }
-            .background(AppTheme.background)
+            .background(AppTheme.background.ignoresSafeArea())
             .navigationTitle("")
             .platformInlineNavigationTitle()
         }
+        .tint(AppTheme.accent)
     }
 
     private func setupField(label: String, placeholder: String, text: Binding<String>) -> some View {
@@ -304,6 +313,7 @@ struct ServerSetupGuideView: View {
             TextField(placeholder, text: text)
                 .textFieldStyle(.plain)
                 .font(.subheadline)
+                .foregroundStyle(AppTheme.ink)
                 #if os(iOS)
                 .keyboardType(label.contains("端口") || label.contains("IP") ? .numbersAndPunctuation : .default)
                 .autocorrectionDisabled()

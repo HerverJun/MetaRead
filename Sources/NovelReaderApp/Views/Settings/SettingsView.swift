@@ -12,6 +12,18 @@ struct SettingsView: View {
         store.sources.filter(\.isEnabled).count
     }
 
+    private var runningDownloadCount: Int {
+        store.downloads.filter { $0.state == .running }.count
+    }
+
+    private var downloadDetail: String {
+        guard !store.downloads.isEmpty else { return "暂无下载任务" }
+        if runningDownloadCount > 0 {
+            return "共 \(store.downloads.count) 个任务，\(runningDownloadCount) 个进行中"
+        }
+        return "共 \(store.downloads.count) 个任务"
+    }
+
     private var fontLabel: String {
         if let custom = store.readerTheme.customFontName, !custom.isEmpty {
             return ReaderFontLibrary.displayName(custom)
@@ -32,14 +44,15 @@ struct SettingsView: View {
                         PageHeader(title: "设置", subtitle: statusMessage)
                             .padding(.top, 18)
 
-                        serviceSummary
-                        sourceSummary
+                        appearanceAndInteractionCard
                         readingStyleCard
-                        syncCard
+                        toolsAndResourcesCard
                         backupCard
+
                         Link(destination: URL(string: "https://github.com/hankdab/MetaRead/blob/main/PRIVACY.md")!) {
                             Label("隐私政策", systemImage: "hand.raised")
-                                .foregroundStyle(AppTheme.ink)
+                                .font(.subheadline)
+                                .foregroundStyle(AppTheme.mutedInk)
                         }
                         .padding(.vertical, 8)
                     }
@@ -66,82 +79,68 @@ struct SettingsView: View {
         }
     }
 
-    private var serviceSummary: some View {
+    private var appearanceAndInteractionCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            PremiumSectionLabel(title: "阅读服务")
+            PremiumSectionLabel(title: "外观与交互")
             PremiumCard {
-                VStack(spacing: 0) {
-                    settingsLink("小说服务", detail: store.novelConnection?.name ?? "连接 go-novel-dl，搜索并阅读小说",
-                                 icon: "text.book.closed") {
-                        NovelServiceSettingsView()
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("外观模式")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.ink)
+                        Picker("外观模式", selection: $store.readerTheme.appearanceMode) {
+                            ForEach(AppAppearanceMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .onChange(of: store.readerTheme.appearanceMode) { _, _ in
+                            store.save()
+                        }
                     }
-                    RowDivider()
-                    settingsLink("NAS 与阅读服务器", detail: connectionDetail, icon: "externaldrive") {
-                        NASView()
+
+                    cardDivider
+
+                    settingToggleRow(
+                        title: "音量键翻页",
+                        subtitle: "阅读时通过机身音量键切换上一页或下一页",
+                        isOn: $store.readerTheme.effectiveVolumeKeyPageTurn
+                    )
+                    .onChange(of: store.readerTheme.effectiveVolumeKeyPageTurn) { _, _ in
+                        store.save()
+                    }
+
+                    if store.readerTheme.effectiveVolumeKeyPageTurn {
+                        cardDivider
+                        settingToggleRow(
+                            title: "反转音量键方向",
+                            subtitle: "默认音量减下一页，开启后音量加下一页",
+                            isOn: $store.readerTheme.effectiveInvertVolumeKeyDirection
+                        )
+                        .onChange(of: store.readerTheme.effectiveInvertVolumeKeyDirection) { _, _ in
+                            store.save()
+                        }
+                    }
+
+                    cardDivider
+
+                    settingToggleRow(
+                        title: "阅读时防止自动锁屏",
+                        subtitle: "进入阅读界面后保持屏幕常亮",
+                        isOn: $store.readerTheme.effectiveKeepScreenAwake
+                    )
+                    .onChange(of: store.readerTheme.effectiveKeepScreenAwake) { _, _ in
+                        store.save()
                     }
                 }
             }
         }
-    }
-
-    private var connectionDetail: String {
-        let count = store.nasConnections.filter { $0.kind != .goNovel }.count
-        return count == 0 ? "同步 Reader 书架，或从 WebDAV 导入" : "已添加 \(count) 个连接"
-    }
-
-    private var sourceSummary: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            PremiumSectionLabel(title: "书源与检索")
-            PremiumCard {
-                VStack(spacing: 0) {
-                    settingsLink("翻译与联网搜索", detail: "设置服务商、翻译语言和 API Key",
-                                 icon: "character.book.closed") {
-                        ReadingAssistantSettings()
-                    }
-                    RowDivider()
-                    settingsLink("书源管理", detail: store.sources.isEmpty
-                                 ? "添加推荐书源，或导入自己的书源"
-                                 : "已启用 \(enabledSourceCount) 个，共 \(store.sources.count) 个",
-                                 icon: "books.vertical") {
-                        BookSourceManagementView()
-                    }
-                    RowDivider()
-                    settingsLink("备用书源搜索", detail: "用已启用的书源查找书名或作者",
-                                 icon: "magnifyingglass") {
-                        LegacySourceSearchView()
-                    }
-                }
-            }
-        }
-    }
-
-    private func settingsLink<Destination: View>(
-        _ title: String, detail: String, icon: String, @ViewBuilder destination: () -> Destination
-    ) -> some View {
-        NavigationLink(destination: destination()) {
-            PremiumRow {
-                PremiumIcon(systemName: icon)
-            } content: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.headline).foregroundStyle(AppTheme.ink)
-                    Text(detail).font(.subheadline).foregroundStyle(AppTheme.mutedInk)
-                }
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-            } trailing: {
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(AppTheme.mutedInk)
-                    .accessibilityHidden(true)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     private var readingStyleCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            PremiumSectionLabel(title: "阅读")
+            PremiumSectionLabel(title: "阅读排版")
             PremiumCard {
                 VStack(spacing: 12) {
                     NavigationLink {
@@ -161,13 +160,16 @@ struct SettingsView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(AppTheme.mutedInk)
                         }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    RowDivider()
+                    cardDivider
                     sliderRow(title: "字号", value: $store.readerTheme.fontSize, range: 14...30, step: 1)
-                    RowDivider()
+                    cardDivider
                     sliderRow(title: "行距", value: $store.readerTheme.lineSpacing, range: 2...18, step: 1)
-                    RowDivider()
+                    cardDivider
+                    sliderRow(title: "段距", value: $store.readerTheme.paragraphSpacing, range: 4...28, step: 1)
+                    cardDivider
                     sliderRow(
                         title: "字距",
                         value: $store.readerTheme.effectiveCharacterSpacing,
@@ -175,7 +177,7 @@ struct SettingsView: View {
                         step: 0.5,
                         valueText: { $0.formatted(.number.precision(.fractionLength(1))) }
                     )
-                    RowDivider()
+                    cardDivider
                     sliderRow(
                         title: "首行",
                         value: $store.readerTheme.effectiveFirstLineIndent,
@@ -183,42 +185,39 @@ struct SettingsView: View {
                         step: 0.5,
                         valueText: { "\($0.formatted(.number.precision(.fractionLength(1))))字" }
                     )
-                    RowDivider()
-                    sliderRow(title: "段距", value: $store.readerTheme.paragraphSpacing, range: 4...28, step: 1)
-                    RowDivider()
-                    Toggle("加粗正文", isOn: $store.readerTheme.isBold)
-                        .tint(AppTheme.accent)
-                        .font(.subheadline.weight(.medium))
-                        .onChange(of: store.readerTheme.isBold) { _, _ in store.save() }
+                    cardDivider
+                    Toggle(isOn: $store.readerTheme.isBold) {
+                        Text("加粗正文")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.ink)
+                    }
+                    .toggleStyle(.switch)
+                    .tint(AppTheme.accent)
+                    .onChange(of: store.readerTheme.isBold) { _, _ in store.save() }
                 }
             }
         }
     }
 
-    private var syncCard: some View {
+    private var toolsAndResourcesCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            PremiumSectionLabel(title: "iCloud 备份")
+            PremiumSectionLabel(title: "工具与资源")
             PremiumCard {
                 VStack(spacing: 0) {
-                    HStack(spacing: 10) {
-                        Button {
-                            Task { await store.pushCloudSync() }
-                        } label: {
-                            Label("上传", systemImage: "icloud.and.arrow.up")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            Task { await store.pullCloudSync() }
-                        } label: {
-                            Label("恢复", systemImage: "icloud.and.arrow.down")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(AppTheme.accent)
+                    settingsLink("下载与缓存管理", detail: downloadDetail, icon: "arrow.down.circle") {
+                        DownloadsView(embeddedInNavigationStack: true)
                     }
-                    .padding(.top, 12)
+                    RowDivider()
+                    settingsLink("翻译与 AI 助手", detail: "设置服务商、翻译语言和 API Key", icon: "character.book.closed") {
+                        ReadingAssistantSettings()
+                    }
+                    RowDivider()
+                    settingsLink("本地书源管理", detail: store.sources.isEmpty
+                                 ? "添加推荐书源，或导入自己的书源"
+                                 : "已启用 \(enabledSourceCount) 个，共 \(store.sources.count) 个",
+                                 icon: "books.vertical") {
+                        BookSourceManagementView()
+                    }
                 }
             }
         }
@@ -226,7 +225,7 @@ struct SettingsView: View {
 
     private var backupCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            PremiumSectionLabel(title: "备份")
+            PremiumSectionLabel(title: "数据备份")
             PremiumCard {
                 VStack(spacing: 0) {
                     #if os(macOS) && MAC_APP_STORE
@@ -255,6 +254,51 @@ struct SettingsView: View {
         }
     }
 
+    private var cardDivider: some View {
+        Rectangle()
+            .fill(AppTheme.hairline)
+            .frame(height: 1)
+    }
+
+    private func settingsLink<Destination: View>(
+        _ title: String, detail: String, icon: String, @ViewBuilder destination: () -> Destination
+    ) -> some View {
+        NavigationLink(destination: destination()) {
+            PremiumRow {
+                PremiumIcon(systemName: icon)
+            } content: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(AppTheme.ink)
+                    Text(detail).font(.caption).foregroundStyle(AppTheme.mutedInk)
+                }
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            } trailing: {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AppTheme.mutedInk)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func settingToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.ink)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.mutedInk)
+            }
+        }
+        .toggleStyle(.switch)
+        .tint(AppTheme.accent)
+    }
+
     private func sliderRow(
         title: String,
         value: Binding<Double>,
@@ -279,16 +323,6 @@ struct SettingsView: View {
         .padding(.vertical, 4)
     }
 
-    private func toggleRow(title: String, icon: String, isOn: Binding<Bool>) -> some View {
-        HStack(spacing: 12) {
-            PremiumIcon(systemName: icon, tint: AppTheme.accent)
-            Toggle(title, isOn: isOn)
-                .tint(AppTheme.accent)
-                .font(.subheadline.weight(.medium))
-        }
-        .padding(.vertical, 8)
-    }
-
     private func settingsActionRow(title: String, subtitle: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             PremiumRow {
@@ -307,6 +341,7 @@ struct SettingsView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(AppTheme.mutedInk)
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -429,7 +464,7 @@ struct BookSourceManagementView: View {
             if store.sources.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("还没有书源").font(.headline)
-                    Text("添加书源后，就能在备用书源搜索中查找在线书籍。本地阅读无需书源。")
+                    Text("添加书源后，就能在书源页查找在线书籍。本地阅读无需书源。")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 6)
