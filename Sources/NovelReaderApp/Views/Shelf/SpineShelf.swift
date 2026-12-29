@@ -355,20 +355,19 @@ private struct SpineRow<Actions: View>: View {
     }
 }
 
-private struct SpineScene<Actions: View>: View, @MainActor Animatable {
+private struct SpineScene<Actions: View>: View {
     let books: [Book]
+    #if compiler(>=6.2)
     var position: Double
+    #else
+    nonisolated(unsafe) var position: Double
+    #endif
     let layout: SpineLayout
     let selection: Int
     let reduceMotion: Bool
     let select: (Book) -> Void
     let read: (Book) -> Void
     @ViewBuilder let menu: (Book) -> Actions
-
-    var animatableData: Double {
-        get { position }
-        set { position = newValue }
-    }
 
     var body: some View {
         ZStack {
@@ -412,3 +411,19 @@ private struct SpineScene<Actions: View>: View, @MainActor Animatable {
         }
     }
 }
+
+#if compiler(>=6.2)
+extension SpineScene: @MainActor Animatable {
+    var animatableData: Double {
+        get { position }
+        set { position = newValue }
+    }
+}
+#else
+extension SpineScene: Animatable {
+    nonisolated var animatableData: Double {
+        get { position }
+        set { position = newValue }
+    }
+}
+#endif

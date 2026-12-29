@@ -9,10 +9,10 @@ on:
       runner:
         description: "GitHub macOS runner"
         required: false
-        default: "macos-26-intel"
+        default: "macos-15-intel"
         type: choice
         options:
-          - macos-26-intel
+          - macos-15-intel
           - macos-26
           - macos-latest
 
@@ -22,8 +22,8 @@ concurrency:
 
 jobs:
   build-ios-ipa:
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
-    timeout-minutes: 25
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 15
 
     steps:
       - name: Checkout

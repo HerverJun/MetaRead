@@ -3,7 +3,7 @@ import UIKit
 import CoreText
 
 /// Hit testing uses the same Core Text frame as drawing. No duplicate text layout or repagination.
-class SelectablePage: UIView, @MainActor UIEditMenuInteractionDelegate {
+class SelectablePage: UIView {
     var textFrame: CTFrame? { didSet { clearSelection() } }
     var source: NSString = ""
     var column = CGSize.zero
@@ -136,4 +136,10 @@ class SelectablePage: UIView, @MainActor UIEditMenuInteractionDelegate {
         clearSelection()
     }
 }
+
+#if compiler(>=6.2)
+extension SelectablePage: @MainActor UIEditMenuInteractionDelegate {}
+#else
+extension SelectablePage: UIEditMenuInteractionDelegate {}
+#endif
 #endif
