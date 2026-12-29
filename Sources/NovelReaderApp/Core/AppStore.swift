@@ -24,6 +24,13 @@ final class AppStore: ObservableObject {
     @Published var lastReaderServerSyncAt: Date?
     @Published var showServerSetup = false
     @Published var readerServerRecoveryNotes: [UUID: String] = [:]
+    @Published var readerServerSources: [ReaderServerBookSource] = []
+    @Published var isLoadingReaderServerSources = false
+    @Published var readerServerSearchResults: [ReaderServerSearchBook] = []
+    @Published var isReaderServerSearching = false
+    @Published var readerServerSearchError: String?
+    var readerServerSearchTask: Task<Void, Never>?
+    var activeNASBaseURLs: [UUID: URL] = [:]
     @Published var novelResults: [NovelSearchGroup] = []
     @Published var novelSites: [NovelSite] = []
     @Published var novelSearchError: String?
@@ -373,6 +380,35 @@ final class AppStore: ObservableObject {
         if selectedBook?.id == bookID { selectedBook = book }
         if chapterChanged { markBookNeedsReaderSync(bookID) }
         saveMetadata()
+    }
+
+    func togglePinBook(_ book: Book) {
+        guard let index = books.firstIndex(where: { $0.id == book.id }) else { return }
+        books[index].effectiveIsPinned.toggle()
+        if selectedBook?.id == book.id { selectedBook = books[index] }
+        saveMetadata()
+    }
+
+    func activeBaseURL(for connection: NASConnection) -> URL {
+        activeNASBaseURLs[connection.id] ?? connection.baseURL
+    }
+
+    func candidateBaseURLs(for connection: NASConnection) -> [URL] {
+        var urls: [URL] = []
+        if let active = activeNASBaseURLs[connection.id] {
+            urls.append(active)
+        }
+        if !urls.contains(connection.baseURL) {
+            urls.append(connection.baseURL)
+        }
+        if let fallback = connection.fallbackURL, !urls.contains(fallback) {
+            urls.append(fallback)
+        }
+        return urls
+    }
+
+    func markActiveBaseURL(_ url: URL, for connection: NASConnection) {
+        activeNASBaseURLs[connection.id] = url
     }
 
     func startSearch(keyword: String) {

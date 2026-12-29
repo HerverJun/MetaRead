@@ -9,15 +9,28 @@ import UIKit
 // MARK: - Theme
 
 enum AppTheme {
-    static let background    = Color(hex: "#FAFAFA")
-    static let surface       = Color(hex: "#F0F0F0")
-    static let elevatedSurface = Color.white
-    static let ink           = Color(hex: "#191919")
-    static let mutedInk      = Color(hex: "#696969")
-    static let hairline      = Color.black.opacity(0.10)
-    static let accent        = Color(hex: "#242424")
-    static let success       = Color(hex: "#555555")
-    static let destructive   = Color(hex: "#C0392B")
+    private static func dynamic(light: String, dark: String) -> Color {
+        #if os(macOS)
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            let match = appearance.bestMatch(from: [.darkAqua, .aqua])
+            return match == .darkAqua ? NSColor(Color(hex: dark)) : NSColor(Color(hex: light))
+        })
+        #else
+        return Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark ? UIColor(Color(hex: dark)) : UIColor(Color(hex: light))
+        })
+        #endif
+    }
+
+    static let background      = dynamic(light: "#F8F7F4", dark: "#121315")
+    static let surface         = dynamic(light: "#FFFFFF", dark: "#1C1D20")
+    static let elevatedSurface = dynamic(light: "#FFFFFF", dark: "#24262A")
+    static let ink             = dynamic(light: "#191919", dark: "#EAE8E3")
+    static let mutedInk        = dynamic(light: "#6E6A63", dark: "#9A968E")
+    static let hairline        = dynamic(light: "#E5E2DC", dark: "#2C2E33")
+    static let accent          = dynamic(light: "#2B4C7E", dark: "#7BA4E2")
+    static let success         = dynamic(light: "#2F7D4E", dark: "#58B37B")
+    static let destructive     = Color(hex: "#C84B31")
 }
 
 // MARK: - Layout containers

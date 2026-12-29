@@ -55,11 +55,17 @@ struct Book: Identifiable, Codable, Hashable, Sendable {
     var isReaderServerBacked: Bool?
     var novelIdentity: NovelIdentity?
     var comicReading: ComicReading?
+    var isPinned: Bool?
     var status: ReadingStatus
     var progress: ReadingProgress
     var chapters: [Chapter]
     var addedAt: Date
     var updatedAt: Date
+
+    var effectiveIsPinned: Bool {
+        get { isPinned ?? false }
+        set { isPinned = newValue }
+    }
 
     var resolvedLocalURL: URL? { LibraryCache.resolve(localURL) }
     var resolvedCoverImageURL: URL? { LibraryCache.resolve(coverImageURL) }
@@ -181,6 +187,30 @@ enum ReaderFontDesign: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
 enum ReaderReadingMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case paged, scroll
     var id: Self { self }
@@ -204,6 +234,10 @@ struct ReaderTheme: Identifiable, Codable, Hashable, Sendable {
 
     var readingModeRawValue: String?
     var dualPageWhenUnfolded: Bool?
+    var appearanceModeRawValue: String?
+    var volumeKeyPageTurn: Bool?
+    var invertVolumeKeyDirection: Bool?
+    var keepScreenAwake: Bool?
 
     var readingMode: ReaderReadingMode {
         get { readingModeRawValue.flatMap(ReaderReadingMode.init(rawValue:)) ?? .paged }
@@ -213,6 +247,26 @@ struct ReaderTheme: Identifiable, Codable, Hashable, Sendable {
     var effectiveDualPageWhenUnfolded: Bool {
         get { dualPageWhenUnfolded ?? true }
         set { dualPageWhenUnfolded = newValue }
+    }
+
+    var appearanceMode: AppAppearanceMode {
+        get { appearanceModeRawValue.flatMap(AppAppearanceMode.init(rawValue:)) ?? .system }
+        set { appearanceModeRawValue = newValue.rawValue }
+    }
+
+    var effectiveVolumeKeyPageTurn: Bool {
+        get { volumeKeyPageTurn ?? true }
+        set { volumeKeyPageTurn = newValue }
+    }
+
+    var effectiveInvertVolumeKeyDirection: Bool {
+        get { invertVolumeKeyDirection ?? false }
+        set { invertVolumeKeyDirection = newValue }
+    }
+
+    var effectiveKeepScreenAwake: Bool {
+        get { keepScreenAwake ?? true }
+        set { keepScreenAwake = newValue }
     }
 
     var effectiveCharacterSpacing: Double {
@@ -249,6 +303,8 @@ struct NASConnection: Identifiable, Codable, Hashable, Sendable {
     var name: String
     var kind: NASKind
     var baseURL: URL
+    var fallbackURL: URL?
+    var defaultPath: String?
     var username: String
     var password: String
     var isEnabled: Bool
@@ -258,6 +314,8 @@ struct NASConnection: Identifiable, Codable, Hashable, Sendable {
         name: String,
         kind: NASKind,
         baseURL: URL,
+        fallbackURL: URL? = nil,
+        defaultPath: String? = nil,
         username: String,
         password: String,
         isEnabled: Bool
@@ -266,6 +324,8 @@ struct NASConnection: Identifiable, Codable, Hashable, Sendable {
         self.name = name
         self.kind = kind
         self.baseURL = baseURL
+        self.fallbackURL = fallbackURL
+        self.defaultPath = defaultPath
         self.username = username
         self.password = password
         self.isEnabled = isEnabled
@@ -276,6 +336,8 @@ struct NASConnection: Identifiable, Codable, Hashable, Sendable {
         case name
         case kind
         case baseURL
+        case fallbackURL
+        case defaultPath
         case username
         case password
         case isEnabled
@@ -287,6 +349,8 @@ struct NASConnection: Identifiable, Codable, Hashable, Sendable {
         name = try container.decode(String.self, forKey: .name)
         kind = try container.decode(NASKind.self, forKey: .kind)
         baseURL = try container.decode(URL.self, forKey: .baseURL)
+        fallbackURL = try container.decodeIfPresent(URL.self, forKey: .fallbackURL)
+        defaultPath = try container.decodeIfPresent(String.self, forKey: .defaultPath)
         username = try container.decodeIfPresent(String.self, forKey: .username) ?? ""
         password = try container.decodeIfPresent(String.self, forKey: .password) ?? ""
         isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
@@ -298,9 +362,38 @@ struct NASConnection: Identifiable, Codable, Hashable, Sendable {
         try container.encode(name, forKey: .name)
         try container.encode(kind, forKey: .kind)
         try container.encode(baseURL, forKey: .baseURL)
+        try container.encodeIfPresent(fallbackURL, forKey: .fallbackURL)
+        try container.encodeIfPresent(defaultPath, forKey: .defaultPath)
         try container.encode(username, forKey: .username)
         try container.encode(isEnabled, forKey: .isEnabled)
     }
+}
+
+struct ReaderServerBookSource: Identifiable, Codable, Hashable, Sendable {
+    var bookSourceUrl: String
+    var bookSourceName: String
+    var bookSourceGroup: String?
+    var enabled: Bool?
+    var customOrder: Int?
+
+    var id: String { bookSourceUrl }
+    var isEnabled: Bool { enabled ?? true }
+}
+
+struct ReaderServerSearchBook: Identifiable, Codable, Hashable, Sendable {
+    var bookUrl: String
+    var origin: String
+    var originName: String?
+    var name: String
+    var author: String?
+    var coverUrl: String?
+    var intro: String?
+    var latestChapterTitle: String?
+    var tocUrl: String?
+    var kind: String?
+    var wordCount: String?
+
+    var id: String { "\(origin)|\(bookUrl)" }
 }
 
 enum NASKind: String, Codable, CaseIterable, Identifiable, Sendable {
