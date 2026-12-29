@@ -1,0 +1,73 @@
+name: Build iOS Unsigned IPA
+
+on:
+  push:
+    branches:
+      - herver-dev
+  workflow_dispatch:
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check Xcode & install XcodeGen
+        run: |
+          xcodebuild -version
+          swift --version
+          brew install xcodegen
+          bash scripts/generate-xcode.sh
+
+      - name: Build iOS Release (Unsigned)
+        run: |
+          xcodebuild \
+            -project NovelReader.xcodeproj \
+            -scheme NovelReader-iOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            clean build
+
+      - name: Package Unsigned IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/NovelReader-iOS.app"
+          test -d "$APP_PATH"
+
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist")
+          DISPLAY_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$APP_PATH/Info.plist")
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
+          BUILD_NUM=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Info.plist")
+          echo "Bundle ID: $BUNDLE_ID"
+          echo "Display Name: $DISPLAY_NAME"
+          echo "Version: $VERSION ($BUILD_NUM)"
+
+          test "$BUNDLE_ID" = "com.herver.metaread"
+          test "$DISPLAY_NAME" = "元阅 Pro"
+
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && zip -r -y "../MetaRead-Pro-iOS-unsigned.ipa" Payload)
+          ls -lh MetaRead-Pro-iOS-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetaRead-Pro-iOS-unsigned-${{ github.run_number }}
+          path: MetaRead-Pro-iOS-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30

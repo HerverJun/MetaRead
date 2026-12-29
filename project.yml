@@ -28,8 +28,8 @@ targets:
     info:
       path: Config/iOS-Info.plist
       properties:
-        CFBundleDisplayName: 元阅
-        CFBundleName: 元阅
+        CFBundleDisplayName: 元阅 Pro
+        CFBundleName: 元阅 Pro
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
@@ -82,7 +82,7 @@ targets:
                 - application/vnd.comicbook+zip
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.cyberzen.reader
+        PRODUCT_BUNDLE_IDENTIFIER: com.herver.metaread
         CODE_SIGN_ENTITLEMENTS: Config/iOS.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
