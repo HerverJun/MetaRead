@@ -109,11 +109,19 @@ struct ReaderView: View {
         }
         .sheet(isPresented: $showStylePanel, onDismiss: store.saveMetadata) { ReaderStylePanel() }
         .sheet(isPresented: $showDownload) { NovelDownloadSheet(book: displayedBook) }
-        .readerHUDAutoHide(interaction: hudInteractionToken,
-                           enabled: showsHUD && chapterHasContent && !isScrubbing && !showCatalog
-                               && !showStylePanel && !showDownload && !showCacheMenu) {
-            showsHUD = false
-            showsScrubber = false
+        .readerKeepScreenAwake(store.readerTheme.effectiveKeepScreenAwake)
+        .volumeKeyPageTurn(
+            enabled: store.readerTheme.effectiveVolumeKeyPageTurn
+                && store.readerTheme.readingMode == .paged
+                && chapterHasContent
+                && !showCatalog
+                && !showStylePanel
+                && !showDownload
+                && !showCacheMenu
+                && !isScrubbing,
+            invertDirection: store.readerTheme.effectiveInvertVolumeKeyDirection
+        ) { delta in
+            location.turnPage?(delta)
         }
         .onChange(of: chapterHasContent, initial: true) { _, hasContent in
             if !hasContent { showsHUD = true }
@@ -685,7 +693,8 @@ private extension ReaderView {
         return GeometryReader { geo in
             let overlay = ReaderOverlayLayout(size: geo.size, trailingSafeArea: geo.safeAreaInsets.trailing,
                                               topSafeArea: geo.safeAreaInsets.top, bottomSafeArea: geo.safeAreaInsets.bottom)
-            let readingSize = overlay.readingSize(showsHUD: showsHUD, showsScrubber: showsScrubber)
+            // Keep the reading canvas full-size even when menus open so toggling HUD never repaginates or jumps.
+            let readingSize = geo.size
             let layout = ReaderViewportLayout(size: readingSize, divisions: geo.readerDivisions, mode: theme.readingMode,
                                               dualPage: theme.effectiveDualPageWhenUnfolded, showSidebar: showsSidebar,
                                               viewportWidth: geo.size.width)
@@ -732,7 +741,6 @@ private extension ReaderView {
                                 return adjacent.hasReaderText ? adjacent : nil
                             }
                             PreparedChapterView(theme: theme, layout: layout, native: native, neighbors: neighbors)
-                                .id(chapter.id)
                         }
                     } else {
                         chapterNotice(nil, in: layout)
@@ -754,18 +762,32 @@ private extension ReaderView {
                                        cache: canCacheFollowingChapters ? { store.cacheFollowingChapters(for: currentBook, limit: 50) } : nil,
                                        download: currentBook.novelIdentity != nil ? { showDownload = true } : nil,
                                        hasCatalog: !currentBook.chapters.isEmpty,
-                                       chapterFraction: { location.fraction })
+                                       chapterFraction: { location.fraction },
+                                       isNightMode: ReaderNightModeToggle.isDark(theme),
+                                       toggleNightMode: toggleNightMode)
                 }
+            }
+            .readerHUDAutoHide(interaction: hudInteractionToken,
+                               enabled: overlay.usesSystemRail && showsHUD && chapterHasContent && !isScrubbing
+                                   && !showCatalog && !showStylePanel && !showDownload && !showCacheMenu) {
+                showsHUD = false
+                showsScrubber = false
             }
             .ignoresSafeArea(.container, edges: overlay.usesSystemRail ? .trailing : [])
             .foregroundStyle(Color(hex: theme.foregroundHex))
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
+        .overlay(alignment: .top) {
             if showsHUD, let id = chapter?.id, let note = store.readerServerRecoveryNotes[id] {
-                Text(note).font(.caption).padding(8).background(.thinMaterial, in: Capsule())
+                Text(note)
+                    .font(.caption)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.thinMaterial, in: Capsule())
+                    .padding(.top, 60)
+                    .allowsHitTesting(false)
             }
         }
-        .preferredColorScheme(theme.backgroundHex.uppercased() == "#161719" || theme.backgroundHex.uppercased() == "#1B1D1F" ? .dark : .light)
+        .preferredColorScheme(ReaderNightModeToggle.isDark(theme) ? .dark : .light)
     }
 
     func jump(to index: Int, atEnd: Bool = false) {
@@ -797,6 +819,12 @@ private extension ReaderView {
         store.saveMetadata()
     }
 
+    func toggleNightMode() {
+        location.capture?()
+        ReaderNightModeToggle.toggle(in: &store.readerTheme)
+        store.saveMetadata()
+    }
+
     func setSidebar(_ visible: Bool) {
         guard showsSidebar != visible else { return }
         location.capture?()
@@ -821,48 +849,145 @@ private struct PreparedChapterView: View {
     let layout: ReaderViewportLayout
     let native: ReaderNativeContext
     let neighbors: [Chapter]
-    private struct Request: Equatable {
+
+    private struct LayoutSignature: Hashable, Sendable {
+        var width: CGFloat
+        var height: CGFloat
+        var contentWidth: CGFloat
+        var contentHeight: CGFloat
+        var isSpread: Bool
+        var hasSidebar: Bool
+        var horizontalMargin: CGFloat
+
+        init(_ layout: ReaderViewportLayout) {
+            width = layout.size.width
+            height = layout.size.height
+            contentWidth = layout.contentSize.width
+            contentHeight = layout.contentSize.height
+            isSpread = layout.isSpread
+            hasSidebar = layout.sidebar != nil
+            horizontalMargin = layout.horizontalMargin
+        }
+    }
+
+    private struct CacheKey: Hashable, Sendable {
+        var chapterID: UUID
+        var title: String
+        var contentHash: Int
+        var contentLength: Int
+        var typography: ReaderTypographyKey
+        var mode: ReaderReadingMode
+        var layout: LayoutSignature
+    }
+
+    private struct Request: Equatable, Sendable {
         var chapter: Chapter
         var typography: ReaderTypographyKey
         var mode: ReaderReadingMode
         var layout: ReaderViewportLayout
+
+        var cacheKey: CacheKey {
+            CacheKey(
+                chapterID: chapter.id,
+                title: chapter.title,
+                contentHash: chapter.localText.hashValue,
+                contentLength: chapter.localText.utf16.count,
+                typography: typography,
+                mode: mode,
+                layout: LayoutSignature(layout)
+            )
+        }
     }
+
     private struct Output: Sendable {
+        var chapterID: UUID
+        var mode: ReaderReadingMode
         var layout: ReaderViewportLayout
         var document: ReaderDocument
         var pagination: ReaderPagination?
     }
+
     @State private var output: Output?
+    @State private var hotCache: [CacheKey: Output] = [:]
+    @State private var cacheOrder: [CacheKey] = []
+
     var body: some View {
-        let request = request(for: native.chapter)
+        let currentRequest = request(for: native.chapter)
+        let currentKey = currentRequest.cacheKey
         let adjacentRequests = neighbors.map(self.request(for:))
+        let activeOutput = resolveDisplayOutput(for: currentRequest, key: currentKey)
+
         Group {
-            if let output, let pagination = output.pagination, !pagination.pages.isEmpty {
-                NativeReaderPagedView(layout: output.layout, pagination: pagination, context: native, document: output.document)
-            } else if let output {
-                NativeReaderScrollView(document: output.document, layout: output.layout, context: native)
-                    .frame(width: output.layout.left.width, height: output.layout.left.height)
-                    .position(x: output.layout.left.midX, y: output.layout.left.midY)
+            if let activeOutput,
+               activeOutput.mode == .paged,
+               let pagination = activeOutput.pagination,
+               !pagination.pages.isEmpty {
+                NativeReaderPagedView(layout: activeOutput.layout,
+                                      pagination: pagination,
+                                      context: native,
+                                      document: activeOutput.document)
+            } else if let activeOutput {
+                NativeReaderScrollView(document: activeOutput.document,
+                                       layout: activeOutput.layout,
+                                       context: native)
+                    .frame(width: activeOutput.layout.left.width, height: activeOutput.layout.left.height)
+                    .position(x: activeOutput.layout.left.midX, y: activeOutput.layout.left.midY)
             } else {
                 ProgressView().accessibilityLabel("正在排版")
             }
         }
-        .task(id: request) {
-            let prepared = await Self.prepare(request, theme: theme, priority: .userInitiated)
+        .task(id: currentRequest) {
+            if let cached = hotCache[currentKey] {
+                if output?.chapterID != cached.chapterID || output?.document !== cached.document ||
+                    output?.pagination !== cached.pagination || output?.layout != cached.layout {
+                    output = cached
+                }
+                return
+            }
+            let prepared = await Self.prepare(currentRequest, theme: theme, priority: .userInitiated)
             guard !Task.isCancelled else { return }
-            // Sample the outgoing native viewport while it is still mounted. In particular,
-            // a scroll in progress may not have delivered a deceleration checkpoint yet.
-            if output != nil { native.location.capture?() }
+            // Sample the outgoing native viewport while it is still mounted for same-chapter reflow.
+            if let existing = output, existing.chapterID == native.chapter.id {
+                native.location.capture?()
+            }
+            storeInHotCache(prepared, for: currentKey)
             output = prepared
         }
         .task(id: adjacentRequests) {
             // Wait until a drag or a series of font changes settles before warming neighbors.
             guard !adjacentRequests.isEmpty else { return }
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .milliseconds(250))
             for next in adjacentRequests {
                 guard !Task.isCancelled else { return }
-                _ = await Self.prepare(next, theme: theme, priority: .utility)
+                let nextKey = next.cacheKey
+                if hotCache[nextKey] != nil { continue }
+                let prepared = await Self.prepare(next, theme: theme, priority: .utility)
+                guard !Task.isCancelled else { return }
+                storeInHotCache(prepared, for: nextKey)
             }
+        }
+    }
+
+    private func resolveDisplayOutput(for request: Request, key: CacheKey) -> Output? {
+        if let hit = hotCache[key] {
+            return hit
+        }
+        if let output, output.chapterID == request.chapter.id, output.mode == request.mode {
+            return output
+        }
+        return nil
+    }
+
+    private func storeInHotCache(_ value: Output, for key: CacheKey) {
+        hotCache[key] = value
+        if let existingIndex = cacheOrder.firstIndex(of: key) {
+            cacheOrder.remove(at: existingIndex)
+        }
+        cacheOrder.append(key)
+        let maxEntries = 8
+        while cacheOrder.count > maxEntries {
+            let evicted = cacheOrder.removeFirst()
+            hotCache.removeValue(forKey: evicted)
         }
     }
 
@@ -875,8 +1000,18 @@ private struct PreparedChapterView: View {
             let document = ReaderTypographyEngine.shared.document(chapter: request.chapter, theme: theme,
                                                                   maxImageWidth: request.layout.contentSize.width,
                                                                   pageHeight: request.layout.contentSize.height)
-            let pages = request.mode == .paged ? ReaderPaginator.shared.paginate(document, pageSize: request.layout.contentSize) : nil
-            return Output(layout: request.layout, document: document, pagination: pages)
+            let pages: ReaderPagination?
+            if request.mode == .paged {
+                pages = ReaderPaginator.shared.cachedPagination(for: document, pageSize: request.layout.contentSize)
+                    ?? ReaderPaginator.shared.paginate(document, pageSize: request.layout.contentSize)
+            } else {
+                pages = nil
+            }
+            return Output(chapterID: request.chapter.id,
+                          mode: request.mode,
+                          layout: request.layout,
+                          document: document,
+                          pagination: pages)
         }
         return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
     }

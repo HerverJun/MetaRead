@@ -29,6 +29,7 @@ struct ReaderStylePanel: View {
                                 store.readerTheme.name = paper.0
                                 store.readerTheme.backgroundHex = paper.1
                                 store.readerTheme.foregroundHex = paper.2
+                                ReaderNightModeToggle.rememberLightPaperIfNeeded(store.readerTheme)
                             } label: {
                                 VStack(spacing: 6) {
                                     Circle().fill(Color(hex: paper.1))
@@ -95,6 +96,26 @@ struct ReaderStylePanel: View {
                             }.padding(.top, 12)
                         }
                     }
+                    #if os(iOS)
+                    Divider()
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("阅读交互")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Toggle("音量键翻页", isOn: $store.readerTheme.effectiveVolumeKeyPageTurn)
+                        Toggle(isOn: $store.readerTheme.effectiveInvertVolumeKeyDirection) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("反转音量键方向")
+                                Text("默认音量减下一页，开启后音量加下一页")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(!store.readerTheme.effectiveVolumeKeyPageTurn)
+                        .opacity(store.readerTheme.effectiveVolumeKeyPageTurn ? 1 : 0.45)
+                        Toggle("阅读时保持屏幕常亮", isOn: $store.readerTheme.effectiveKeepScreenAwake)
+                    }
+                    #endif
                 }.padding(22).frame(maxWidth: 560).frame(maxWidth: .infinity)
             }
             .tint(.primary)

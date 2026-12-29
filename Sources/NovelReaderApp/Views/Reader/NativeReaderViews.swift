@@ -9,6 +9,7 @@ final class ReaderLocation {
     @ObservationIgnored var anchor: Int
     var fraction = 0.0
     @ObservationIgnored var capture: (() -> Void)?
+    @ObservationIgnored var turnPage: ((Int) -> Void)?
     init(anchor: Int) { self.anchor = anchor }
 }
 
@@ -105,6 +106,7 @@ private final class SpreadCell: UICollectionViewCell {
         for page in [leading, trailing] {
             page.isOpaque = false
             page.contentMode = .redraw
+            page.layer.drawsAsynchronously = true
             page.isAccessibilityElement = true
             contentView.addSubview(page)
         }
@@ -147,13 +149,23 @@ struct NativeReaderPagedView: UIViewRepresentable {
         let coordinator = bridge.coordinator
         let previous = coordinator.parent
         coordinator.parent = self
-        if previous.document !== document || coordinator.framesetter == nil {
-            coordinator.framesetter = CTFramesetterCreateWithAttributedString(document.text)
+        if previous.document !== document {
+            coordinator.framesetter = nil
+            coordinator.framesetterDocumentID = nil
+        }
+        context.location.capture = { [weak coordinator, weak view] in
+            if let view { coordinator?.settled(view, preserveAnchor: true) }
+        }
+        context.location.turnPage = { [weak coordinator, weak view] delta in
+            guard let coordinator, let view else { return }
+            coordinator.turnPage(delta, in: view, animated: true)
         }
         guard !coordinator.ready || previous.layout != layout || previous.pagination !== pagination ||
-                previous.context.chapterCount != context.chapterCount else { return }
+                previous.document !== document || previous.context.chapterCount != context.chapterCount ||
+                previous.context.ink != context.ink else { return }
         guard layout.size.width > 0, layout.size.height > 0 else { return }
         coordinator.ready = true
+        coordinator.pendingTargetSpread = nil
         view.bounds.size = layout.size
         (view.collectionViewLayout as? UICollectionViewFlowLayout)?.itemSize = layout.size
         view.reloadData()
@@ -163,9 +175,6 @@ struct NativeReaderPagedView: UIViewRepresentable {
         if context.location.anchor >= document.text.length {
             context.location.anchor = pagination.pages[page].nsRange.location
         }
-        context.location.capture = { [weak coordinator, weak view] in
-            if let view { coordinator?.settled(view, preserveAnchor: true) }
-        }
         view.setContentOffset(CGPoint(x: CGFloat(page / coordinator.stride) * layout.size.width, y: 0), animated: false)
     }
 
@@ -173,6 +182,8 @@ struct NativeReaderPagedView: UIViewRepresentable {
         var parent: NativeReaderPagedView
         var ready = false
         var framesetter: CTFramesetter?
+        var framesetterDocumentID: UUID?
+        var pendingTargetSpread: Int?
         init(_ parent: NativeReaderPagedView) { self.parent = parent }
         var stride: Int { parent.layout.isSpread ? 2 : 1 }
         var count: Int { (parent.pagination.pages.count + stride - 1) / stride }
@@ -190,17 +201,32 @@ struct NativeReaderPagedView: UIViewRepresentable {
             return cell
         }
 
+        private func fallbackFramesetter() -> CTFramesetter {
+            if let cached = parent.pagination.framesetter { return cached }
+            if let existing = framesetter, framesetterDocumentID == parent.document.id {
+                return existing
+            }
+            let created = CTFramesetterCreateWithAttributedString(parent.document.text)
+            framesetter = created
+            framesetterDocumentID = parent.document.id
+            return created
+        }
+
         private func configure(_ page: PrintedPage, at index: Int, in rect: CGRect?) {
             let pages = parent.pagination.pages
             guard let rect, pages.indices.contains(index) else { page.isHidden = true; return }
             let ctx = parent.context
+            let slice = pages[index]
             page.frame = rect
             page.column = parent.layout.contentSize
             page.isHidden = false
-            let path = CGPath(rect: CGRect(origin: .zero, size: page.column), transform: nil)
-            let range = pages[index].nsRange
-            page.textFrame = framesetter.map {
-                CTFramesetterCreateFrame($0, CFRange(location: range.location, length: 0), path, nil)
+            let range = slice.nsRange
+            if let cachedFrame = slice.frame {
+                page.textFrame = cachedFrame
+            } else {
+                let path = CGPath(rect: CGRect(origin: .zero, size: page.column), transform: nil)
+                page.textFrame = CTFramesetterCreateFrame(fallbackFramesetter(),
+                                                          CFRange(location: range.location, length: 0), path, nil)
             }
             page.source = parent.document.text.string as NSString
             page.lookup = parent.lookup
@@ -211,7 +237,7 @@ struct NativeReaderPagedView: UIViewRepresentable {
             page.progress = ctx.bookProgress(Double(NSMaxRange(range)) / Double(max(1, parent.document.text.length)))
             page.folio = "第 \(ctx.chapter.index + 1) 章    \(index + 1) / \(pages.count)  ·  \(Int(fraction * 100))%"
             page.progressLabel = page.progress.formatted(.percent.precision(.fractionLength(0)))
-            page.accessibilityLabel = pages[index].text.string
+            page.accessibilityLabel = slice.text.string
             page.accessibilityValue = page.folio
             page.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "阅读工具") { _ in
                 ctx.toggleHUD()
@@ -220,15 +246,49 @@ struct NativeReaderPagedView: UIViewRepresentable {
             page.setNeedsDisplay()
         }
 
+        func turnPage(_ delta: Int, in view: UICollectionView, animated: Bool = true) {
+            guard view.bounds.width > 0, count > 0, delta != 0 else { return }
+            let step = delta > 0 ? 1 : -1
+            let base: Int
+            if let pending = pendingTargetSpread, !view.isDragging, !view.isTracking {
+                base = pending
+            } else {
+                base = min(count - 1, max(0, Int((view.contentOffset.x / view.bounds.width).rounded())))
+            }
+            let target = base + step
+            guard (0..<count).contains(target) else {
+                pendingTargetSpread = nil
+                parent.context.turn(step)
+                return
+            }
+            pendingTargetSpread = target
+            view.setContentOffset(CGPoint(x: CGFloat(target) * view.bounds.width, y: 0), animated: animated)
+            if !animated { settled(view) }
+        }
+
         @objc func tap(_ gesture: UITapGestureRecognizer) {
-            guard let view = gesture.view as? UICollectionView, view.bounds.width > 0, count > 0 else { return }
-            let x = (gesture.location(in: view).x - view.bounds.minX) / view.bounds.width
-            guard x < 0.24 || x > 0.76 else { parent.context.toggleHUD(); return }
-            let delta = x < 0.24 ? -1 : 1
-            let current = Int((view.contentOffset.x / view.bounds.width).rounded())
-            let target = current + delta
-            guard (0..<count).contains(target) else { parent.context.turn(delta); return }
-            view.setContentOffset(CGPoint(x: CGFloat(target) * view.bounds.width, y: 0), animated: true)
+            guard let view = gesture.view as? UICollectionView,
+                  view.bounds.width > 0, view.bounds.height > 0, count > 0 else { return }
+            let point = gesture.location(in: view)
+            let x = (point.x - view.bounds.minX) / view.bounds.width
+            let y = (point.y - view.bounds.minY) / view.bounds.height
+            let delta: Int?
+            if x < 0.26 {
+                delta = -1
+            } else if x > 0.66 || (x >= 0.26 && y > 0.74) {
+                delta = 1
+            } else {
+                delta = nil
+            }
+            guard let delta else {
+                parent.context.toggleHUD()
+                return
+            }
+            turnPage(delta, in: view, animated: true)
+        }
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            pendingTargetSpread = nil
         }
 
         func scrollViewWillEndDragging(_ view: UIScrollView, withVelocity velocity: CGPoint,
@@ -246,6 +306,7 @@ struct NativeReaderPagedView: UIViewRepresentable {
         }
 
         func settled(_ view: UIScrollView, preserveAnchor: Bool = false) {
+            pendingTargetSpread = nil
             guard view.bounds.width > 0, count > 0 else { return }
             let spread: Int
             if preserveAnchor && !view.isDragging && !view.isDecelerating {
@@ -267,7 +328,7 @@ struct NativeReaderPagedView: UIViewRepresentable {
 
 final class ScrollReaderCanvas: UIView {
     let text = UITextView(usingTextLayoutManager: false)
-    let heading = UILabel(), folio = UILabel(), pull = UILabel()
+    let heading = UILabel(), folio = UILabel(), pull = UILabel(), topPull = UILabel()
     let line = UIView(), fill = UIView()
     var margin: CGFloat = 22
 
@@ -281,11 +342,13 @@ final class ScrollReaderCanvas: UIView {
         text.contentInsetAdjustmentBehavior = .never
         text.textContainer.lineFragmentPadding = 0
         text.textContainerInset = UIEdgeInsets(top: 8, left: 0, bottom: 32, right: 0)
-        for label in [heading, folio, pull] { label.font = .systemFont(ofSize: 10, weight: .medium) }
+        for label in [heading, folio, pull, topPull] { label.font = .systemFont(ofSize: 10, weight: .medium) }
         line.addSubview(fill)
         pull.textAlignment = .center
         pull.isHidden = true
-        [text, heading, folio, line, pull].forEach(addSubview)
+        topPull.textAlignment = .center
+        topPull.isHidden = true
+        [text, heading, folio, line, pull, topPull].forEach(addSubview)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -296,6 +359,7 @@ final class ScrollReaderCanvas: UIView {
         heading.frame = CGRect(x: margin, y: 6, width: width, height: 16)
         folio.frame = CGRect(x: margin, y: bounds.height - 29, width: width, height: 16)
         pull.frame = CGRect(x: margin, y: text.frame.maxY - 26, width: width, height: 22)
+        topPull.frame = CGRect(x: margin, y: text.frame.minY + 4, width: width, height: 22)
         line.frame = CGRect(x: margin, y: bounds.height - 8, width: width, height: 1.5)
     }
 }
@@ -330,11 +394,17 @@ struct NativeReaderScrollView: UIViewRepresentable {
     func updateUIView(_ canvas: ScrollReaderCanvas, context bridge: Context) {
         let coordinator = bridge.coordinator
         let changed = !coordinator.ready || coordinator.parent.document !== document ||
-            coordinator.parent.layout.left.size != layout.left.size
+            coordinator.parent.layout.left.size != layout.left.size ||
+            coordinator.parent.context.ink != context.ink
         let newDocument = !coordinator.ready || coordinator.parent.document !== document
         coordinator.parent = self
+        context.location.turnPage = nil
+        context.location.capture = { [weak coordinator] in coordinator?.refreshFolio(save: true) }
         guard changed else { return }
         coordinator.ready = false
+        coordinator.armedDirection = 0
+        canvas.pull.isHidden = true
+        canvas.topPull.isHidden = true
         canvas.margin = layout.horizontalMargin
         canvas.bounds.size = layout.left.size
         canvas.setNeedsLayout()
@@ -345,7 +415,7 @@ struct NativeReaderScrollView: UIViewRepresentable {
             return true
         }]
         canvas.heading.text = context.chapter.title
-        [canvas.heading, canvas.folio, canvas.pull].forEach { $0.textColor = context.ink.withAlphaComponent(0.62) }
+        [canvas.heading, canvas.folio, canvas.pull, canvas.topPull].forEach { $0.textColor = context.ink.withAlphaComponent(0.62) }
         canvas.fill.backgroundColor = context.ink.withAlphaComponent(0.55)
         canvas.line.backgroundColor = context.ink.withAlphaComponent(0.10)
         let length = document.text.length
@@ -361,7 +431,6 @@ struct NativeReaderScrollView: UIViewRepresentable {
         } else { canvas.text.setContentOffset(.zero, animated: false) }
         coordinator.ready = true
         coordinator.refreshFolio(save: false)
-        context.location.capture = { [weak coordinator] in coordinator?.refreshFolio(save: true) }
     }
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
@@ -370,7 +439,7 @@ struct NativeReaderScrollView: UIViewRepresentable {
         weak var tapRecognizer: UITapGestureRecognizer?
         weak var twoFingerPan: UIPanGestureRecognizer?
         var ready = false
-        private var armed = false
+        var armedDirection = 0
         private var twoFingerHandled = false
         init(_ parent: NativeReaderScrollView) { self.parent = parent }
 
@@ -456,16 +525,46 @@ struct NativeReaderScrollView: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ view: UIScrollView) {
-            guard ready, let canvas, view.isDragging, parent.context.chapter.index + 1 < parent.context.chapterCount else { return }
+            guard ready, let canvas, view.isDragging else { return }
+
+            let pullDown = -view.contentOffset.y
+            if pullDown > 0, parent.context.chapter.index > 0 {
+                let reached = pullDown >= 56
+                if reached && armedDirection != -1 {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                armedDirection = reached ? -1 : 0
+                canvas.topPull.text = reached ? "松手返回上一章" : "下拉返回上一章"
+                canvas.topPull.alpha = min(1, pullDown / 36)
+                canvas.topPull.isHidden = false
+                canvas.pull.isHidden = true
+                return
+            } else if !canvas.topPull.isHidden {
+                canvas.topPull.isHidden = true
+                if armedDirection == -1 { armedDirection = 0 }
+            }
+
+            guard parent.context.chapter.index + 1 < parent.context.chapterCount else {
+                if !canvas.pull.isHidden {
+                    canvas.pull.isHidden = true
+                    if armedDirection == 1 { armedDirection = 0 }
+                }
+                return
+            }
             let end = max(0, view.contentSize.height - view.bounds.height)
             let over = view.contentOffset.y - end
             guard over > 0 else {
-                if !canvas.pull.isHidden { canvas.pull.isHidden = true; armed = false }
+                if !canvas.pull.isHidden {
+                    canvas.pull.isHidden = true
+                    if armedDirection == 1 { armedDirection = 0 }
+                }
                 return
             }
             let reached = over >= 56
-            if reached && !armed { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-            armed = reached
+            if reached && armedDirection != 1 {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            armedDirection = reached ? 1 : 0
             canvas.pull.text = reached ? "松手进入下一章" : "上拉进入下一章"
             canvas.pull.alpha = min(1, over / 36)
             canvas.pull.isHidden = false
@@ -473,10 +572,14 @@ struct NativeReaderScrollView: UIViewRepresentable {
 
         func scrollViewDidEndDragging(_ view: UIScrollView, willDecelerate decelerate: Bool) {
             canvas?.pull.isHidden = true
-            if armed {
-                armed = false
-                parent.context.turnChapter(1)
-            } else if !decelerate { refreshFolio(save: true) }
+            canvas?.topPull.isHidden = true
+            let direction = armedDirection
+            armedDirection = 0
+            if direction != 0 {
+                parent.context.turnChapter(direction)
+            } else if !decelerate {
+                refreshFolio(save: true)
+            }
         }
         func scrollViewDidEndDecelerating(_ view: UIScrollView) { refreshFolio(save: true) }
         func scrollViewDidScrollToTop(_ scrollView: UIScrollView) { refreshFolio(save: true) }
