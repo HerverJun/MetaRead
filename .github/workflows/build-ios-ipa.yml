@@ -9,12 +9,12 @@ on:
       runner:
         description: "GitHub macOS runner"
         required: false
-        default: "macos-15-intel"
+        default: "macos-26-intel"
         type: choice
         options:
-          - macos-15-intel
+          - macos-26-intel
+          - macos-26
           - macos-latest
-          - macos-15
 
 concurrency:
   group: ios-ipa-${{ github.ref }}
@@ -22,20 +22,24 @@ concurrency:
 
 jobs:
   build-ios-ipa:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 25
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Check Xcode & install XcodeGen
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
+      - name: Check Xcode & generate project
         run: |
           xcodebuild -version
           swift --version
-          command -v xcodegen >/dev/null || brew install xcodegen
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fsSL -o "${RUNNER_TEMP}/xcodegen.zip" \
+              https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+            unzip -q -o "${RUNNER_TEMP}/xcodegen.zip" -d "${RUNNER_TEMP}/xcodegen-dist"
+            export PATH="${RUNNER_TEMP}/xcodegen-dist/xcodegen/bin:${PATH}"
+          fi
+          xcodegen --version
           bash scripts/generate-xcode.sh
 
       - name: Build iOS Release (Unsigned)
