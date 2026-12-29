@@ -41,10 +41,12 @@ struct ReaderViewportLayout: Equatable, Sendable {
          dualPage: Bool = true, showSidebar: Bool = true, viewportWidth: CGFloat? = nil) {
         self.size = size
         let bounds = CGRect(origin: .zero, size: size)
-        let fold = divisions.map { $0.intersection(bounds) }.first {
-            !$0.isNull && !$0.isEmpty &&
-            (($0.height >= size.height * 0.7 && $0.minX >= 110 && size.width - $0.maxX >= 110) ||
-             ($0.width >= size.width * 0.7 && $0.minY >= 100 && size.height - $0.maxY >= 100))
+        let intersected: [CGRect] = divisions.map { $0.intersection(bounds) }
+        let fold: CGRect? = intersected.first { rect in
+            guard !rect.isNull && !rect.isEmpty else { return false }
+            let verticalFold = rect.height >= size.height * 0.7 && rect.minX >= 110 && (size.width - rect.maxX) >= 110
+            let horizontalFold = rect.width >= size.width * 0.7 && rect.minY >= 100 && (size.height - rect.maxY) >= 100
+            return verticalFold || horizontalFold
         }
         division = fold
         let horizontal = fold.flatMap { $0.width > $0.height ? $0 : nil }

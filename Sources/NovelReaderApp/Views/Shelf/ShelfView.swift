@@ -200,10 +200,12 @@ struct ShelfViewport: Equatable {
 
     init(size: CGSize, divisions: [CGRect] = [], preferredDetailsHeight: CGFloat = 256) {
         let bounds = CGRect(origin: .zero, size: size)
-        let division = divisions.map { $0.intersection(bounds) }.first {
-            !$0.isNull && !$0.isEmpty &&
-            (($0.height >= size.height * 0.7 && $0.minX > 100 && size.width - $0.maxX > 100) ||
-             ($0.width >= size.width * 0.7 && $0.minY > 100 && size.height - $0.maxY > 100))
+        let intersected: [CGRect] = divisions.map { $0.intersection(bounds) }
+        let division: CGRect? = intersected.first { rect in
+            guard !rect.isNull && !rect.isEmpty else { return false }
+            let verticalFold = rect.height >= size.height * 0.7 && rect.minX > 100 && (size.width - rect.maxX) > 100
+            let horizontalFold = rect.width >= size.width * 0.7 && rect.minY > 100 && (size.height - rect.maxY) > 100
+            return verticalFold || horizontalFold
         }
         if let division, division.height > division.width {
             gallery = CGRect(x: 0, y: 0, width: division.minX - 12, height: size.height)
