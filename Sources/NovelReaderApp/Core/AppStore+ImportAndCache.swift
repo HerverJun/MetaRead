@@ -52,12 +52,61 @@ extension AppStore {
     }
 
     /// The file provider must stay accessible until the copy and cover generation finish.
-    func importSelectedFile(_ url: URL) async -> String? {
+    private func readSecurityScopedFile(_ url: URL) async -> Result<Book, Error> {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard BookFormat.localFileFormat(for: url) == .cbz else { return importLocalFile(url) }
-        let result = await Task.detached(priority: .userInitiated) { try self.readLocalFile(url) }.result
+        return await Task.detached(priority: .userInitiated) {
+            try self.readLocalFile(url)
+        }.result
+    }
+
+    /// The file provider must stay accessible until the copy and cover generation finish.
+    func importSelectedFile(_ url: URL) async -> String? {
+        let result = await readSecurityScopedFile(url)
         return finishImport(result)
+    }
+
+    func importSelectedFiles(
+        _ urls: [URL],
+        onProgress: (@MainActor (Int, Int, String) -> Void)? = nil
+    ) async -> [String] {
+        guard !urls.isEmpty else { return [] }
+        if urls.count == 1, let single = urls.first {
+            onProgress?(1, 1, single.lastPathComponent)
+            if let error = await importSelectedFile(single) {
+                return [error]
+            }
+            return []
+        }
+
+        var errors: [String] = []
+        var importedCount = 0
+        for (index, url) in urls.enumerated() {
+            onProgress?(index + 1, urls.count, url.lastPathComponent)
+            let result = await readSecurityScopedFile(url)
+            switch result {
+            case .success(let book):
+                insertImportedBook(book, updateActivityMessage: false, persistNow: false)
+                importedCount += 1
+            case .failure(let error):
+                errors.append("\(url.lastPathComponent)：\(error.localizedDescription)")
+            }
+        }
+
+        if importedCount > 0 {
+            if errors.isEmpty {
+                activityMessage = "已导入 \(importedCount) 本书籍"
+            } else {
+                activityMessage = "已导入 \(importedCount) 本书籍，\(errors.count) 本失败"
+            }
+            if !isLibraryLoading {
+                save()
+                Task { try? await flushScheduledSave() }
+            }
+        } else if let firstError = errors.first {
+            activityMessage = "导入失败：\(firstError)"
+        }
+        return errors
     }
 
     @discardableResult
@@ -65,18 +114,26 @@ extension AppStore {
         finishImport(Result { try readLocalFile(url) })
     }
 
+    private func insertImportedBook(_ book: Book, updateActivityMessage: Bool, persistNow: Bool) {
+        if isLibraryLoading {
+            pendingFileImports.append(book)
+            return
+        }
+        books.insert(book, at: 0)
+        selectedBook = book
+        if updateActivityMessage {
+            activityMessage = "已导入 \(book.fileFormatTitle)：\(book.title)"
+        }
+        if persistNow {
+            save()
+            Task { try? await flushScheduledSave() }
+        }
+    }
+
     private func finishImport(_ result: Result<Book, Error>) -> String? {
         switch result {
         case .success(let book):
-            if isLibraryLoading {
-                pendingFileImports.append(book)
-                return nil
-            }
-            books.insert(book, at: 0)
-            selectedBook = book
-            activityMessage = "已导入 \(book.fileFormatTitle)：\(book.title)"
-            save()
-            Task { try? await flushScheduledSave() }
+            insertImportedBook(book, updateActivityMessage: true, persistNow: true)
             return nil
         case .failure(let error):
             activityMessage = "导入失败：\(error.localizedDescription)"
