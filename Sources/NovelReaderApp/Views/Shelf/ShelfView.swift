@@ -4,25 +4,62 @@ import UniformTypeIdentifiers
 struct ShelfView: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage("YuanYue.shelf.selectedBook") private var selectedBookID = ""
+    @AppStorage("YuanYue.shelf.displayMode") private var displayModeRaw = ShelfDisplayMode.grid.rawValue
+    @AppStorage("YuanYue.shelf.sortOption") private var sortOptionRaw = ShelfSortOption.recentlyRead.rawValue
     @State private var searchText = ""
     @State private var statusFilter: ReadingStatus?
-    @State private var showSearch = false
     @State private var isImporterPresented = false
     @State private var detailBook: Book?
     @State private var readerBook: Book?
     @State private var deleteCandidate: Book?
     @State private var importError: String?
-    @State private var isImportingComic = false
+    @State private var importProgress: ImportProgressState?
+
+    private struct ImportProgressState: Equatable {
+        var current: Int
+        var total: Int
+        var fileName: String
+
+        var title: String {
+            if total > 1 {
+                return "正在导入 \(current)/\(total) 本…"
+            }
+            return "正在导入书籍…"
+        }
+    }
 
     private static let importTypes: [UTType] = [
         .pdf, .plainText, UTType(filenameExtension: "epub") ?? .data, .zip,
         UTType(filenameExtension: "cbz") ?? UTType(importedAs: "com.cyberzen.reader.cbz", conformingTo: .zip)
     ]
 
+    private var displayModeBinding: Binding<ShelfDisplayMode> {
+        Binding(
+            get: { ShelfDisplayMode(rawValue: displayModeRaw) ?? .grid },
+            set: { displayModeRaw = $0.rawValue }
+        )
+    }
+
+    private var sortOptionBinding: Binding<ShelfSortOption> {
+        Binding(
+            get: { ShelfSortOption(rawValue: sortOptionRaw) ?? .recentlyRead },
+            set: { sortOptionRaw = $0.rawValue }
+        )
+    }
+
+    private var currentDisplayMode: ShelfDisplayMode {
+        ShelfDisplayMode(rawValue: displayModeRaw) ?? .grid
+    }
+
+    private var currentSortOption: ShelfSortOption {
+        ShelfSortOption(rawValue: sortOptionRaw) ?? .recentlyRead
+    }
+
     private var filteredBooks: [Book] {
-        guard !searchText.isEmpty else { return store.books }
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return store.books }
         return store.books.filter { book in
-            book.title.localizedCaseInsensitiveContains(searchText) || book.author.localizedCaseInsensitiveContains(searchText)
+            book.title.localizedCaseInsensitiveContains(keyword) || book.author.localizedCaseInsensitiveContains(keyword)
         }
     }
 
@@ -57,29 +94,36 @@ struct ShelfView: View {
                 if let book = deleteCandidate { store.deleteBook(book); if readerBook?.id == book.id { readerBook = nil } }
                 deleteCandidate = nil
             }
+            Button("取消", role: .cancel) { deleteCandidate = nil }
+        } message: {
+            if let book = deleteCandidate {
+                Text("将从书架移除《\(book.title)》及相关下载任务。")
+            }
         }
         .alert("导入失败", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
             Button("重新选择") { importError = nil; isImporterPresented = true }
-            Button("取消", role: .cancel) { importError = nil }
+            Button("好", role: .cancel) { importError = nil }
         } message: { Text(importError ?? "") }
-        .disabled(isImportingComic)
+        .disabled(importProgress != nil)
         .overlay {
-            if isImportingComic {
-                ProgressView("正在导入漫画…")
-                    .padding(20)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            if let progress = importProgress {
+                importProgressOverlay(progress)
             }
         }
-        .fileImporter(isPresented: $isImporterPresented, allowedContentTypes: Self.importTypes) { result in
+        .fileImporter(
+            isPresented: $isImporterPresented,
+            allowedContentTypes: Self.importTypes,
+            allowsMultipleSelection: true
+        ) { result in
             do {
-                let url = try result.get()
-                isImportingComic = BookFormat.localFileFormat(for: url) == .cbz
-                Task { @MainActor in
-                    defer { isImportingComic = false }
-                    importError = await store.importSelectedFile(url)
-                }
-            } catch CocoaError.userCancelled { return }
-            catch { importError = error.localizedDescription }
+                let urls = try result.get()
+                guard !urls.isEmpty else { return }
+                startBatchImport(urls)
+            } catch CocoaError.userCancelled {
+                return
+            } catch {
+                importError = error.localizedDescription
+            }
         }
         .onAppear { restoreSelection() }
         .onChange(of: store.isLibraryLoading) { _, _ in restoreSelection() }
@@ -96,53 +140,139 @@ struct ShelfView: View {
         Binding(get: { inline ? nil : readerBook }, set: { readerBook = $0 })
     }
 
-    private var library: some View {
-        NavigationStack {
-            shelfContent
-            .background(SpineShelf.paper.ignoresSafeArea())
-            #if os(iOS)
-            .scrollDismissesKeyboard(.interactively)
-            .navigationTitle("")
-            #else
-            .navigationTitle("书架")
-            #endif
-            .platformInlineNavigationTitle()
-            .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if !store.books.isEmpty || showSearch {
-                        Button { showSearch.toggle(); if !showSearch { searchText = "" } } label: { Image(systemName: "magnifyingglass") }
-                            .accessibilityLabel(showSearch ? "收起搜索" : "搜索书架").help("搜索书架")
-                    }
-                    Button { isImporterPresented = true } label: { Image(systemName: "plus") }
-                        .accessibilityLabel("导入书籍").help("导入书籍")
-                }
+    private func startBatchImport(_ urls: [URL]) {
+        importProgress = ImportProgressState(
+            current: 1,
+            total: urls.count,
+            fileName: urls.first?.lastPathComponent ?? ""
+        )
+        Task { @MainActor in
+            defer { importProgress = nil }
+            let errors = await store.importSelectedFiles(urls) { current, total, fileName in
+                importProgress = ImportProgressState(current: current, total: total, fileName: fileName)
+            }
+            if !errors.isEmpty {
+                importError = errors.joined(separator: "\n")
             }
         }
     }
 
-    private var shelfContent: some View {
-        VStack(spacing: 0) {
-            if showSearch {
-                PremiumSearchField(placeholder: "书名或作者", text: $searchText)
-                    .font(.shelfSong(16, relativeTo: .body))
-                    .padding(.horizontal, 16).padding(.vertical, 8)
+    private func importProgressOverlay(_ progress: ImportProgressState) -> some View {
+        ZStack {
+            Color.black.opacity(0.18).ignoresSafeArea()
+            VStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.regular)
+                Text(progress.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.ink)
+                if !progress.fileName.isEmpty {
+                    Text(progress.fileName)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.mutedInk)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 220)
+                }
             }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(AppTheme.hairline.opacity(0.6), lineWidth: 0.6)
+            }
+            .shadow(color: .black.opacity(0.14), radius: 16, y: 6)
+        }
+    }
+
+    private var library: some View {
+        NavigationStack {
+            shelfContent
+                .background(AppTheme.background.ignoresSafeArea())
+                .navigationTitle("书架")
+                #if os(macOS)
+                .navigationSubtitle(store.books.isEmpty ? "" : "共 \(store.books.count) 本")
+                #else
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .searchable(text: $searchText, prompt: "搜索书名或作者")
+                .toolbar {
+                    #if os(iOS)
+                    ToolbarItem(placement: .principal) {
+                        VStack(spacing: 1) {
+                            Text("书架")
+                                .font(.headline)
+                                .foregroundStyle(AppTheme.ink)
+                            if !store.books.isEmpty {
+                                Text("共 \(store.books.count) 本")
+                                    .font(.caption2)
+                                    .foregroundStyle(AppTheme.mutedInk)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                    #endif
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        if !store.books.isEmpty {
+                            Button {
+                                displayModeRaw = (currentDisplayMode == .grid ? ShelfDisplayMode.list : .grid).rawValue
+                            } label: {
+                                Image(systemName: currentDisplayMode.toggleIcon)
+                            }
+                            .accessibilityLabel(currentDisplayMode.toggleAccessibilityLabel)
+                            .help(currentDisplayMode.toggleAccessibilityLabel)
+
+                            Menu {
+                                ForEach(ShelfSortOption.allCases) { option in
+                                    Button {
+                                        sortOptionRaw = option.rawValue
+                                    } label: {
+                                        Label(option.title, systemImage: currentSortOption == option ? "checkmark" : option.systemImage)
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "arrow.up.arrow.down")
+                            }
+                            .accessibilityLabel("排序")
+                            .help("排序方式")
+                        }
+
+                        Button { isImporterPresented = true } label: { Image(systemName: "plus") }
+                            .accessibilityLabel("导入书籍").help("导入书籍")
+                    }
+                }
+        }
+    }
+
+    private var shelfContent: some View {
+        Group {
             if store.isLibraryLoading {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.books.isEmpty {
                 EmptyShelf { isImporterPresented = true }
             } else if filteredBooks.isEmpty {
                 ContentUnavailableView {
                     Label("没有匹配的书", systemImage: "magnifyingglass")
-                        .font(.shelfSong(21, relativeTo: .title2))
                 } description: {
                     Text("试试更短的书名，或改用作者名搜索。")
                 } actions: {
-                    Button("清除搜索") { searchText = "" }.frame(minHeight: 44)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Button("清除搜索") { searchText = "" }
+                        .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                SpineShelf(books: filteredBooks, selectedID: $selectedBookID, status: $statusFilter,
-                           read: openReader, details: { detailBook = $0 }, delete: { deleteCandidate = $0 })
+                ShelfGridView(
+                    books: filteredBooks,
+                    statusFilter: $statusFilter,
+                    displayMode: displayModeBinding,
+                    sortOption: sortOptionBinding,
+                    onRead: openReader,
+                    onTogglePin: { store.togglePinBook($0) },
+                    onDetails: { detailBook = $0 },
+                    onDelete: { deleteCandidate = $0 }
+                )
             }
         }
     }
