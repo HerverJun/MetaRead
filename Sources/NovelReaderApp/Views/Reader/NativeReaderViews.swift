@@ -19,7 +19,7 @@ struct ReaderNativeContext {
     let chapterCount: Int
     let ink: UIColor
     let location: ReaderLocation
-    let record: (Int, Double) -> Void
+    let record: @MainActor (Int, Double) -> Void
     let turnChapter: (Int) -> Void
     let toggleHUD: () -> Void
     var setSidebar: ((Bool) -> Void)? = nil
@@ -164,18 +164,52 @@ struct NativeReaderPagedView: UIViewRepresentable {
                 previous.document !== document || previous.context.chapterCount != context.chapterCount ||
                 previous.context.ink != context.ink else { return }
         guard layout.size.width > 0, layout.size.height > 0 else { return }
+        let isNewChapter = !coordinator.ready || previous.document !== document
+        let landedAtEnd = context.location.anchor >= document.text.length
         coordinator.ready = true
         coordinator.pendingTargetSpread = nil
-        view.bounds.size = layout.size
-        (view.collectionViewLayout as? UICollectionViewFlowLayout)?.itemSize = layout.size
-        view.reloadData()
-        view.layoutIfNeeded()
-        guard !pagination.pages.isEmpty else { return }
-        let page = pagination.pageIndex(anchorLocation: context.location.anchor)
-        if context.location.anchor >= document.text.length {
-            context.location.anchor = pagination.pages[page].nsRange.location
+        coordinator.isTurningChapter = false
+
+        var resolvedAnchor = context.location.anchor
+        var resolvedFraction = context.location.fraction
+
+        UIView.performWithoutAnimation {
+            view.bounds.size = layout.size
+            (view.collectionViewLayout as? UICollectionViewFlowLayout)?.itemSize = layout.size
+            view.reloadData()
+            guard !pagination.pages.isEmpty else {
+                view.layoutIfNeeded()
+                return
+            }
+            let page = pagination.pageIndex(anchorLocation: context.location.anchor)
+            let spread = page / coordinator.stride
+            let pages = pagination.pages
+            let first = pages[spread * coordinator.stride]
+            let last = pages[min(pages.count - 1, spread * coordinator.stride + coordinator.stride - 1)]
+            if landedAtEnd {
+                context.location.anchor = first.nsRange.location
+            }
+            resolvedAnchor = context.location.anchor
+            resolvedFraction = Double(NSMaxRange(last.nsRange)) / Double(max(1, document.text.length))
+
+            // Position directly to the target spread BEFORE layoutIfNeeded so backward turns
+            // never lay out and draw page 0 before jumping to the last page.
+            let targetOffset = CGPoint(x: CGFloat(spread) * layout.size.width, y: 0)
+            view.setContentOffset(targetOffset, animated: false)
+            view.layoutIfNeeded()
+            if abs(view.contentOffset.x - targetOffset.x) > 0.5 {
+                view.setContentOffset(targetOffset, animated: false)
+            }
         }
-        view.setContentOffset(CGPoint(x: CGFloat(page / coordinator.stride) * layout.size.width, y: 0), animated: false)
+
+        if isNewChapter && !pagination.pages.isEmpty {
+            let record = context.record
+            let anchorToRecord = resolvedAnchor
+            let fractionToRecord = resolvedFraction
+            Task { @MainActor in
+                record(anchorToRecord, fractionToRecord)
+            }
+        }
     }
 
     final class Coordinator: NSObject, UICollectionViewDataSource, UICollectionViewDelegate {
@@ -184,6 +218,7 @@ struct NativeReaderPagedView: UIViewRepresentable {
         var framesetter: CTFramesetter?
         var framesetterDocumentID: UUID?
         var pendingTargetSpread: Int?
+        var isTurningChapter = false
         init(_ parent: NativeReaderPagedView) { self.parent = parent }
         var stride: Int { parent.layout.isSpread ? 2 : 1 }
         var count: Int { (parent.pagination.pages.count + stride - 1) / stride }
@@ -289,14 +324,28 @@ struct NativeReaderPagedView: UIViewRepresentable {
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
             pendingTargetSpread = nil
+            isTurningChapter = false
         }
 
         func scrollViewWillEndDragging(_ view: UIScrollView, withVelocity velocity: CGPoint,
                                        targetContentOffset: UnsafeMutablePointer<CGPoint>) {
             let x = view.contentOffset.x
             let end = CGFloat(max(0, count - 1)) * view.bounds.width
-            if x < -36 { parent.context.turn(-1) }
-            else if x > end + 36 { parent.context.turn(1) }
+            let direction: Int
+            if x < -36 {
+                direction = -1
+            } else if x > end + 36 {
+                direction = 1
+            } else {
+                return
+            }
+            let targetChapter = parent.context.chapter.index + direction
+            guard (0..<parent.context.chapterCount).contains(targetChapter) else { return }
+            // Cancel UIKit's bounce-back deceleration immediately so it does not stall or override
+            // the incoming chapter's target page offset (especially when landing on the last page).
+            targetContentOffset.pointee = view.contentOffset
+            isTurningChapter = true
+            parent.context.turn(direction)
         }
 
         func scrollViewDidEndDecelerating(_ view: UIScrollView) { settled(view) }
@@ -307,7 +356,7 @@ struct NativeReaderPagedView: UIViewRepresentable {
 
         func settled(_ view: UIScrollView, preserveAnchor: Bool = false) {
             pendingTargetSpread = nil
-            guard view.bounds.width > 0, count > 0 else { return }
+            guard !isTurningChapter, view.bounds.width > 0, count > 0 else { return }
             let spread: Int
             if preserveAnchor && !view.isDragging && !view.isDecelerating {
                 // UIKit may already have resized its bounds before SwiftUI delivers a new layout.
@@ -419,16 +468,25 @@ struct NativeReaderScrollView: UIViewRepresentable {
         canvas.fill.backgroundColor = context.ink.withAlphaComponent(0.55)
         canvas.line.backgroundColor = context.ink.withAlphaComponent(0.10)
         let length = document.text.length
-        if length > 0 && context.location.anchor > 0 {
-            let range = NSRange(location: min(context.location.anchor, length - 1), length: 1)
-            let manager = canvas.text.layoutManager
-            manager.ensureLayout(forCharacterRange: range)
-            let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            let y = manager.boundingRect(forGlyphRange: glyphs, in: canvas.text.textContainer).minY
-            canvas.text.layoutIfNeeded()
-            let end = max(0, canvas.text.contentSize.height - canvas.text.bounds.height)
-            canvas.text.setContentOffset(CGPoint(x: 0, y: min(y, end)), animated: false)
-        } else { canvas.text.setContentOffset(.zero, animated: false) }
+        let landedAtEnd = length > 0 && context.location.anchor >= length
+        UIView.performWithoutAnimation {
+            if length > 0 && context.location.anchor > 0 {
+                let targetLocation = min(context.location.anchor, length - 1)
+                let range = NSRange(location: targetLocation, length: 1)
+                let manager = canvas.text.layoutManager
+                manager.ensureLayout(forCharacterRange: range)
+                let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                let y = manager.boundingRect(forGlyphRange: glyphs, in: canvas.text.textContainer).minY
+                canvas.text.layoutIfNeeded()
+                let end = max(0, canvas.text.contentSize.height - canvas.text.bounds.height)
+                canvas.text.setContentOffset(CGPoint(x: 0, y: landedAtEnd ? end : min(y, end)), animated: false)
+                if landedAtEnd {
+                    context.location.anchor = targetLocation
+                }
+            } else {
+                canvas.text.setContentOffset(.zero, animated: false)
+            }
+        }
         coordinator.ready = true
         coordinator.refreshFolio(save: false)
     }

@@ -129,14 +129,20 @@ struct NASView: View {
 
                 Menu {
                     Button {
+                        store.showServerSetup = true
+                    } label: {
+                        Label("校验码一键初始化", systemImage: "key.fill")
+                    }
+                    Divider()
+                    Button {
                         editorPresentation = .add(.readerServer)
                     } label: {
-                        Label("添加阅读服务器", systemImage: "books.vertical")
+                        Label("手动添加阅读服务器", systemImage: "books.vertical")
                     }
                     Button {
                         editorPresentation = .add(.webDAV)
                     } label: {
-                        Label("添加 WebDAV 文件库", systemImage: "externaldrive.connected.to.line.below")
+                        Label("手动添加 WebDAV 文件库", systemImage: "externaldrive.connected.to.line.below")
                     }
                 } label: {
                     Label("添加连接", systemImage: "plus")
@@ -171,18 +177,26 @@ struct NASView: View {
 
                 VStack(spacing: 10) {
                     Button {
-                        editorPresentation = .add(.readerServer)
+                        store.showServerSetup = true
                     } label: {
-                        Label("添加 Reader 阅读服务器", systemImage: "books.vertical.fill")
+                        Label("校验码一键初始化全部服务", systemImage: "key.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(AppTheme.accent)
 
                     Button {
+                        editorPresentation = .add(.readerServer)
+                    } label: {
+                        Label("手动添加 Reader 阅读服务器", systemImage: "books.vertical.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
                         editorPresentation = .add(.webDAV)
                     } label: {
-                        Label("添加 WebDAV 文件库", systemImage: "folder.fill")
+                        Label("手动添加 WebDAV 文件库", systemImage: "folder.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
@@ -264,10 +278,18 @@ struct NASView: View {
                     if store.isReaderServerSyncing {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text(store.activityMessage.isEmpty ? "正在同步…" : store.activityMessage)
+                            Text(store.activityMessage.isEmpty ? "正在连接阅读服务器…" : store.activityMessage)
                                 .font(.caption)
-                                .foregroundStyle(AppTheme.mutedInk)
-                                .lineLimit(1)
+                                .foregroundStyle(AppTheme.ink)
+                                .lineLimit(2)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(AppTheme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else if let feedback = store.readerServerSyncFeedback {
+                        syncFeedbackBanner(feedback) {
+                            store.readerServerSyncFeedback = nil
                         }
                     }
 
@@ -282,7 +304,7 @@ struct NASView: View {
                         .tint(AppTheme.accent)
 
                         Button {
-                            Task { await store.syncLocalReadingStateWithReaderServer() }
+                            Task { await store.syncLocalReadingStateWithReaderServer(manual: true) }
                         } label: {
                             Label("同步进度", systemImage: "arrow.triangle.2.circlepath")
                                 .frame(maxWidth: .infinity)
@@ -499,6 +521,52 @@ struct NASView: View {
             (result.isReachable ? AppTheme.success : AppTheme.destructive).opacity(0.08),
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
+    }
+
+    private func syncFeedbackBanner(_ feedback: ReaderServerSyncFeedback, onDismiss: @escaping () -> Void) -> some View {
+        let tint: Color
+        let icon: String
+        switch feedback.tone {
+        case .success:
+            tint = AppTheme.success
+            icon = "checkmark.circle.fill"
+        case .info:
+            tint = AppTheme.accent
+            icon = "info.circle.fill"
+        case .failure:
+            tint = AppTheme.destructive
+            icon = "exclamationmark.triangle.fill"
+        }
+
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(feedback.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AppTheme.ink)
+                    Text(feedback.timestamp.formatted(date: .omitted, time: .shortened))
+                        .font(.caption2)
+                        .foregroundStyle(AppTheme.mutedInk)
+                }
+                Text(feedback.detail)
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.mutedInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(AppTheme.mutedInk)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func runConnectionTest(for connection: NASConnection) {

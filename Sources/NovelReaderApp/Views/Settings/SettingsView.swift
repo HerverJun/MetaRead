@@ -186,6 +186,23 @@ struct SettingsView: View {
                         valueText: { "\($0.formatted(.number.precision(.fractionLength(1))))字" }
                     )
                     cardDivider
+                    HStack(spacing: 12) {
+                        Text("对齐")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.ink)
+                            .frame(width: 44, alignment: .leading)
+                        Picker("段落对齐", selection: $store.readerTheme.effectiveTextAlignment) {
+                            ForEach(ReaderTextAlignment.allCases) { alignment in
+                                Text(alignment.title).tag(alignment)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .onChange(of: store.readerTheme.effectiveTextAlignment) { _, _ in
+                            store.save()
+                        }
+                    }
+                    cardDivider
                     Toggle(isOn: $store.readerTheme.isBold) {
                         Text("加粗正文")
                             .font(.subheadline.weight(.medium))

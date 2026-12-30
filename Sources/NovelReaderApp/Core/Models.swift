@@ -218,6 +218,20 @@ enum ReaderReadingMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var symbol: String { self == .paged ? "book.pages" : "scroll" }
 }
 
+enum ReaderTextAlignment: String, Codable, CaseIterable, Identifiable, Sendable {
+    case left
+    case justified
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .left: "左对齐"
+        case .justified: "两端对齐"
+        }
+    }
+}
+
 struct ReaderTheme: Identifiable, Codable, Hashable, Sendable {
     var id = UUID()
     var name: String
@@ -238,6 +252,7 @@ struct ReaderTheme: Identifiable, Codable, Hashable, Sendable {
     var volumeKeyPageTurn: Bool?
     var invertVolumeKeyDirection: Bool?
     var keepScreenAwake: Bool?
+    var textAlignmentRawValue: String?
 
     var readingMode: ReaderReadingMode {
         get { readingModeRawValue.flatMap(ReaderReadingMode.init(rawValue:)) ?? .paged }
@@ -267,6 +282,11 @@ struct ReaderTheme: Identifiable, Codable, Hashable, Sendable {
     var effectiveKeepScreenAwake: Bool {
         get { keepScreenAwake ?? true }
         set { keepScreenAwake = newValue }
+    }
+
+    var effectiveTextAlignment: ReaderTextAlignment {
+        get { textAlignmentRawValue.flatMap(ReaderTextAlignment.init(rawValue:)) ?? .left }
+        set { textAlignmentRawValue = newValue.rawValue }
     }
 
     var effectiveCharacterSpacing: Double {

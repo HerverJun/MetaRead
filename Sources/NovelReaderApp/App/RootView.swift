@@ -68,7 +68,6 @@ struct RootView: View {
             ServerSetupGuideView()
                 .environmentObject(store)
                 .preferredColorScheme(store.readerTheme.appearanceMode.colorScheme)
-                .interactiveDismissDisabled(store.needsServerSetup)
         }
     }
 
@@ -162,160 +161,206 @@ private struct WorkspaceLayout: View {
     }
 }
 
-// MARK: - First-launch server setup guide
+// MARK: - Private backend passcode bootstrap guide
 
 struct ServerSetupGuideView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    @State private var host = ""
-    @State private var port = "4396"
-    @State private var username = ""
-    @State private var password = ""
-    @State private var isTesting = false
-    @State private var testResult: TestResult?
 
-    private enum TestResult {
-        case success
-        case failure(String)
+    @State private var passcode = ""
+    @State private var showAdvanced = !AppStore.hasBuiltInBootstrapEndpoint
+    @State private var customPrimaryURLText = ""
+    @State private var customFallbackURLText = ""
+    @State private var overwriteExisting = false
+    @State private var isSubmitting = false
+    @State private var result: PrivateBackendBootstrapResult?
+
+    private var hasExistingConnections: Bool {
+        !store.nasConnections.isEmpty
     }
 
-    private var resolvedURL: URL? {
-        let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !h.isEmpty else { return nil }
-        let p = port.trimmingCharacters(in: .whitespacesAndNewlines)
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = h
-        if let portNum = Int(p), portNum > 0 { components.port = portNum }
-        components.path = "/"
-        return components.url
+    private var resolvedCustomPrimaryURL: URL? {
+        Self.parseHTTPURL(customPrimaryURLText)
+    }
+
+    private var resolvedCustomFallbackURL: URL? {
+        Self.parseHTTPURL(customFallbackURLText)
+    }
+
+    private var hasEffectiveEndpoint: Bool {
+        AppStore.hasBuiltInBootstrapEndpoint || resolvedCustomPrimaryURL != nil || resolvedCustomFallbackURL != nil
+    }
+
+    private var canSubmit: Bool {
+        !passcode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasEffectiveEndpoint && !isSubmitting
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    // Header
-                    VStack(spacing: 6) {
-                        Image("LaunchIcon")
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 64, height: 64)
-                            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                            .shadow(color: .black.opacity(0.12), radius: 12, y: 6)
-                            .padding(.bottom, 8)
-
-                        Text("欢迎使用元阅")
-                            .font(.system(size: 22, weight: .medium))
-                            .foregroundStyle(AppTheme.ink)
-
-                        Text("连接阅读服务器，开始您的阅读之旅")
-                            .font(.subheadline)
-                            .foregroundStyle(AppTheme.mutedInk)
-                    }
-                    .padding(.top, 28)
-                    .padding(.bottom, 28)
-
-                    // Form
-                    VStack(alignment: .leading, spacing: 18) {
-                        PremiumSectionLabel(title: "服务器地址")
-
-                        PremiumCard {
-                            VStack(spacing: 0) {
-                                setupField(label: "IP / 域名", placeholder: "192.168.1.100", text: $host)
-                                RowDivider()
-                                setupField(label: "端口号", placeholder: "4396", text: $port)
-                            }
-                        }
-
-                        PremiumSectionLabel(title: "认证（选填）")
-
-                        PremiumCard {
-                            VStack(spacing: 0) {
-                                setupField(label: "用户名", placeholder: "可留空", text: $username)
-                                RowDivider()
-                                HStack {
-                                    Text("密码")
-                                        .font(.subheadline)
-                                        .foregroundStyle(AppTheme.ink)
-                                        .frame(width: 80, alignment: .leading)
-                                    SecureField("可留空", text: $password)
-                                        .textFieldStyle(.plain)
-                                        .font(.subheadline)
-                                        .foregroundStyle(AppTheme.ink)
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 12)
-                            }
-                        }
-
-                        if let result = testResult {
-                            switch result {
-                            case .success:
-                                Label("连接成功", systemImage: "checkmark.circle.fill")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(AppTheme.success)
-                            case .failure(let msg):
-                                Label(msg, systemImage: "exclamationmark.triangle.fill")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(AppTheme.destructive)
-                            }
-                        }
-
-                        VStack(spacing: 10) {
-                            Button {
-                                saveAndDismiss()
-                            } label: {
-                                HStack {
-                                    if isTesting {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                            .padding(.trailing, 4)
-                                    }
-                                    Text("连接并开始")
-                                        .font(.headline.weight(.medium))
-                                }
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 46)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(AppTheme.accent)
-                            .disabled(resolvedURL == nil || isTesting)
-
-                            Button {
-                                store.showServerSetup = false
-                            } label: {
-                                Text("暂时跳过")
-                                    .font(.subheadline)
-                                    .foregroundStyle(AppTheme.mutedInk)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.top, 8)
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 32)
+                    headerSection
+                    formSection
                 }
             }
             .background(AppTheme.background.ignoresSafeArea())
             .navigationTitle("")
             .platformInlineNavigationTitle()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        store.markBootstrapGuideDismissed()
+                        store.showServerSetup = false
+                        dismiss()
+                    }
+                }
+            }
         }
         .tint(AppTheme.accent)
     }
 
-    private func setupField(label: String, placeholder: String, text: Binding<String>) -> some View {
+    private var headerSection: some View {
+        VStack(spacing: 6) {
+            Image("LaunchIcon")
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 64, height: 64)
+                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .shadow(color: .black.opacity(0.12), radius: 12, y: 6)
+                .padding(.bottom, 8)
+
+            Text("私人书库一键初始化")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(AppTheme.ink)
+
+            Text("输入校验码后自动配置阅读服务器、WebDAV 书库与书源，凭据仅保存于本机 Keychain。")
+                .font(.subheadline)
+                .foregroundStyle(AppTheme.mutedInk)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+        }
+        .padding(.top, 24)
+        .padding(.bottom, 24)
+    }
+
+    private var formSection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            PremiumSectionLabel(title: "身份校验")
+
+            PremiumCard {
+                HStack(spacing: 12) {
+                    Text("校验码")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.ink)
+                        .frame(width: 64, alignment: .leading)
+                    SecureField("输入私人校验码", text: $passcode)
+                        .textFieldStyle(.plain)
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.ink)
+                        .submitLabel(.go)
+                        .onSubmit {
+                            if canSubmit { submit() }
+                        }
+                        #if os(iOS)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        #endif
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+
+            if hasExistingConnections {
+                PremiumCard {
+                    Toggle(isOn: $overwriteExisting) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("覆盖已有连接配置")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(AppTheme.ink)
+                            Text("默认保留你已手动修改的连接，仅补齐未配置项。")
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.mutedInk)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .tint(AppTheme.accent)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+            }
+
+            DisclosureGroup("自定义引导地址（选填）", isExpanded: $showAdvanced) {
+                PremiumCard {
+                    VStack(spacing: 0) {
+                        endpointField(label: "主引导地址", placeholder: "https://example.com/reader3/bootstrap", text: $customPrimaryURLText)
+                        RowDivider()
+                        endpointField(label: "备用地址", placeholder: "http://192.168.1.100:4396/reader3/bootstrap", text: $customFallbackURLText)
+                    }
+                }
+                .padding(.top, 8)
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(AppTheme.mutedInk)
+
+            if let result {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: result.isSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(result.isSuccess ? AppTheme.success : AppTheme.destructive)
+                    Text(result.message)
+                        .font(.footnote)
+                        .foregroundStyle(result.isSuccess ? AppTheme.success : AppTheme.destructive)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(spacing: 10) {
+                Button {
+                    submit()
+                } label: {
+                    HStack(spacing: 8) {
+                        if isSubmitting {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Text(isSubmitting ? "正在验证并初始化…" : "验证并自动配置")
+                            .font(.headline.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+                .disabled(!canSubmit)
+
+                Button {
+                    store.markBootstrapGuideDismissed()
+                    store.showServerSetup = false
+                    dismiss()
+                } label: {
+                    Text("暂时跳过，稍后手动配置")
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.mutedInk)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 6)
+        }
+        .padding(.horizontal, 24)
+        .padding(.bottom, 32)
+    }
+
+    private func endpointField(label: String, placeholder: String, text: Binding<String>) -> some View {
         HStack {
             Text(label)
                 .font(.subheadline)
                 .foregroundStyle(AppTheme.ink)
-                .frame(width: 80, alignment: .leading)
+                .frame(width: 84, alignment: .leading)
             TextField(placeholder, text: text)
                 .textFieldStyle(.plain)
                 .font(.subheadline)
                 .foregroundStyle(AppTheme.ink)
                 #if os(iOS)
-                .keyboardType(label.contains("端口") || label.contains("IP") ? .numbersAndPunctuation : .default)
+                .keyboardType(.URL)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 #endif
@@ -324,56 +369,34 @@ struct ServerSetupGuideView: View {
         .padding(.vertical, 12)
     }
 
-    private func saveAndDismiss() {
-        guard let url = resolvedURL else { return }
-        isTesting = true
-        testResult = nil
-
+    private func submit() {
+        isSubmitting = true
+        result = nil
         Task {
-            do {
-                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 8)
-                if !username.trimmingCharacters(in: .whitespaces).isEmpty {
-                    let cred = "\(username):\(password)"
-                    if let data = cred.data(using: .utf8) {
-                        request.setValue("Basic \(data.base64EncodedString())", forHTTPHeaderField: "Authorization")
-                    }
-                }
-                let (_, response) = try await URLSession.shared.data(for: request)
-                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if code >= 200 && code < 500 {
-                    addConnectionAndClose(url: url)
-                } else {
-                    isTesting = false
-                    testResult = .failure("服务器返回异常状态码 \(code)")
-                }
-            } catch {
-                addConnectionAndClose(url: url)
+            let outcome = await store.bootstrapPrivateBackend(
+                passcode: passcode,
+                customPrimaryURL: resolvedCustomPrimaryURL,
+                customFallbackURL: resolvedCustomFallbackURL,
+                overwriteExisting: overwriteExisting
+            )
+            isSubmitting = false
+            result = outcome
+            if outcome.isSuccess {
+                dismiss()
             }
         }
     }
 
-    private func addConnectionAndClose(url: URL) {
-        let connection = NASConnection(
-            name: "阅读服务器",
-            kind: .readerServer,
-            baseURL: url,
-            username: username.trimmingCharacters(in: .whitespaces),
-            password: password,
-            isEnabled: true
-        )
-        if let idx = store.nasConnections.firstIndex(where: { $0.kind == .readerServer }) {
-            store.nasConnections[idx] = connection
-        } else {
-            store.nasConnections.insert(connection, at: 0)
+    private static func parseHTTPURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host?.isEmpty == false else {
+            return nil
         }
-        store.save()
-        isTesting = false
-        testResult = .success
-        store.showServerSetup = false
-        store.activityMessage = "已添加阅读服务器：\(url.host ?? "")"
-        Task {
-            await store.syncReaderServerShelfToLocal()
-        }
+        return url
     }
 }
 

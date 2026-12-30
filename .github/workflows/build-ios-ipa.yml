@@ -42,6 +42,27 @@ jobs:
           xcodegen --version
           bash scripts/generate-xcode.sh
 
+      - name: Inject Private Bootstrap Endpoint URLs (Non-Credential)
+        env:
+          BOOTSTRAP_URL: ${{ secrets.METAREAD_BOOTSTRAP_URL }}
+          BOOTSTRAP_FALLBACK_URL: ${{ secrets.METAREAD_BOOTSTRAP_FALLBACK_URL }}
+        run: |
+          PLIST="Config/iOS-Info.plist"
+          if [ -n "$BOOTSTRAP_URL" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :MetaReadBootstrapURL" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :MetaReadBootstrapURL string $BOOTSTRAP_URL" "$PLIST"
+            echo "Injected MetaReadBootstrapURL: yes"
+          else
+            echo "Injected MetaReadBootstrapURL: no"
+          fi
+          if [ -n "$BOOTSTRAP_FALLBACK_URL" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :MetaReadBootstrapFallbackURL" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :MetaReadBootstrapFallbackURL string $BOOTSTRAP_FALLBACK_URL" "$PLIST"
+            echo "Injected MetaReadBootstrapFallbackURL: yes"
+          else
+            echo "Injected MetaReadBootstrapFallbackURL: no"
+          fi
+
       - name: Build iOS Release (Unsigned)
         run: |
           xcodebuild \

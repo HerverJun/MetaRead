@@ -142,18 +142,39 @@ extension AppStore {
     }
 
     func prefetchAdjacentChaptersIfNeeded(bookID: UUID, chapterIndex: Int) async {
+        guard !Task.isCancelled,
+              let book = books.first(where: { $0.id == bookID }),
+              canLoadReaderServerContent(for: book) else { return }
+
+        var targets: [(index: Int, id: UUID)] = []
         for index in [chapterIndex + 1, chapterIndex - 1] {
-            guard !Task.isCancelled, let book = books.first(where: { $0.id == bookID }),
-                  canLoadReaderServerContent(for: book) else { return }
             guard book.chapters.indices.contains(index) else { continue }
             let chapter = book.chapters[index]
             guard !chapter.hasReaderText, chapter.isLocked != true, prefetchTasks[chapter.id] == nil else { continue }
-            let task = Task(priority: .utility) {
-                await readChapter(bookID: bookID, chapterIndex: index, silent: true)
+            targets.append((index: index, id: chapter.id))
+        }
+        guard !targets.isEmpty else { return }
+
+        var launched: [(id: UUID, task: Task<Bool, Never>)] = []
+        for target in targets {
+            let task = Task(priority: .utility) { @MainActor [weak self] in
+                guard let self else { return false }
+                return await self.readChapter(bookID: bookID, chapterIndex: target.index, silent: true)
             }
-            prefetchTasks[chapter.id] = task
-            _ = await task.value
-            prefetchTasks[chapter.id] = nil
+            prefetchTasks[target.id] = task
+            launched.append((id: target.id, task: task))
+        }
+
+        await withTaskGroup(of: UUID.self) { group in
+            for entry in launched {
+                group.addTask {
+                    _ = await entry.task.value
+                    return entry.id
+                }
+            }
+            for await finishedID in group {
+                prefetchTasks[finishedID] = nil
+            }
         }
     }
 

@@ -80,6 +80,7 @@ struct ReaderTypographyKey: Hashable, Sendable {
     let size, lineSpacing, paragraphSpacing, indent, kern: Double
     let bold: Bool
     let ink: String
+    let alignment: ReaderTextAlignment
 
     init(_ theme: ReaderTheme) {
         design = theme.fontDesign
@@ -91,6 +92,7 @@ struct ReaderTypographyKey: Hashable, Sendable {
         kern = theme.fontDesign == .cute ? max(0.4, theme.effectiveCharacterSpacing) : theme.effectiveCharacterSpacing
         bold = theme.isBold
         ink = theme.foregroundHex
+        alignment = theme.effectiveTextAlignment
     }
 }
 
@@ -158,8 +160,8 @@ final class ReaderTypographyEngine: @unchecked Sendable {
 
     private init() {
         fonts.countLimit = 256
-        chapters.countLimit = 12
-        chapters.totalCostLimit = 16 * 1024 * 1024
+        chapters.countLimit = 24
+        chapters.totalCostLimit = 24 * 1024 * 1024
     }
 
     func punctuationFont(theme: ReaderTheme, character: Character) -> CTFont {
@@ -171,21 +173,49 @@ final class ReaderTypographyEngine: @unchecked Sendable {
         return font
     }
 
+    func cachedDocument(chapter: Chapter, theme: ReaderTheme, maxImageWidth: CGFloat = 480,
+                        pageHeight: CGFloat = 600) -> ReaderDocument? {
+        let key = makeChapterCacheKey(chapter: chapter, theme: theme, maxImageWidth: maxImageWidth, pageHeight: pageHeight)
+        return chapters.object(forKey: key)
+    }
+
+    private func makeChapterCacheKey(chapter: Chapter, theme: ReaderTheme, maxImageWidth: CGFloat,
+                                     pageHeight: CGFloat) -> ReaderCacheKey<ChapterKey> {
+        let hasImages = chapter.localText.contains("[[yuanyue-img:")
+        let width = hasImages ? max(1, maxImageWidth) : 0
+        let height = hasImages ? max(1, min(420, pageHeight * 0.7)) : 0
+        let style = ReaderTypographyKey(theme)
+        return ReaderCacheKey(ChapterKey(chapterID: chapter.id, title: chapter.title,
+                                         content: chapter.localText, imageWidth: width, imageHeight: height, typography: style))
+    }
+
     func document(chapter: Chapter, theme: ReaderTheme, maxImageWidth: CGFloat = 480,
                   pageHeight: CGFloat = 600) -> ReaderDocument {
         let hasImages = chapter.localText.contains("[[yuanyue-img:")
         let width = hasImages ? max(1, maxImageWidth) : 0
         let height = hasImages ? max(1, min(420, pageHeight * 0.7)) : 0
         let style = ReaderTypographyKey(theme)
-        let key = ReaderCacheKey(ChapterKey(chapterID: chapter.id, title: chapter.title,
-                                            content: chapter.localText, imageWidth: width, imageHeight: height, typography: style))
+        let key = makeChapterCacheKey(chapter: chapter, theme: theme, maxImageWidth: maxImageWidth, pageHeight: pageHeight)
         if let cached = chapters.object(forKey: key) { return cached }
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = style.lineSpacing
         paragraph.paragraphSpacing = style.paragraphSpacing
         paragraph.firstLineHeadIndent = max(0, style.indent * style.size)
-        paragraph.alignment = .justified
+        paragraph.alignment = style.alignment == .justified ? .justified : .left
+        paragraph.lineBreakMode = .byWordWrapping
+        paragraph.hyphenationFactor = 0
+        let baseParagraphStyle = paragraph.copy() as! NSParagraphStyle
+
+        let unindentedParagraphStyle: NSParagraphStyle?
+        if paragraph.firstLineHeadIndent > 0 {
+            let unindented = paragraph.mutableCopy() as! NSMutableParagraphStyle
+            unindented.firstLineHeadIndent = 0
+            unindentedParagraphStyle = unindented.copy() as? NSParagraphStyle
+        } else {
+            unindentedParagraphStyle = nil
+        }
+
         #if os(macOS)
         let ink = NSColor(Color(hex: style.ink))
         #else
@@ -193,7 +223,7 @@ final class ReaderTypographyEngine: @unchecked Sendable {
         #endif
         let attributes: [NSAttributedString.Key: Any] = [
             .font: ReaderTypography.baseFont(theme: theme), .foregroundColor: ink,
-            .kern: style.kern, .paragraphStyle: paragraph.copy() as! NSParagraphStyle
+            .kern: style.kern, .paragraphStyle: baseParagraphStyle
         ]
         let result = NSMutableAttributedString(string: chapter.localText, attributes: attributes)
         let compact = Dictionary(uniqueKeysWithValues: ReaderTypography.compactPunctuation.map {
@@ -208,6 +238,9 @@ final class ReaderTypographyEngine: @unchecked Sendable {
             }
             offset += length
         }
+        if let unindentedParagraphStyle {
+            applySmartIndentation(in: result, unindentedStyle: unindentedParagraphStyle)
+        }
         if hasImages { insertImages(in: result, width: width, height: height) }
         result.endEditing()
         if !chapter.title.isEmpty {
@@ -215,6 +248,8 @@ final class ReaderTypographyEngine: @unchecked Sendable {
             headingTheme.fontSize = max(24, style.size * 1.4)
             headingTheme.isBold = true
             let heading = NSMutableParagraphStyle()
+            heading.alignment = .left
+            heading.lineBreakMode = .byWordWrapping
             heading.paragraphSpacing = max(22, style.paragraphSpacing * 1.6)
             result.insert(NSAttributedString(string: chapter.title + "\n", attributes: [
                 .font: ReaderTypography.baseFont(theme: headingTheme), .foregroundColor: ink,
@@ -224,6 +259,42 @@ final class ReaderTypographyEngine: @unchecked Sendable {
         let document = ReaderDocument(NSAttributedString(attributedString: result), containsImages: hasImages)
         chapters.setObject(document, forKey: key, cost: result.length * 12)
         return document
+    }
+
+    /// Avoids double-indenting paragraphs whose source text already starts with CJK full-width
+    /// or repeated whitespace indentation, without altering any UTF-16 character offsets.
+    private func applySmartIndentation(in text: NSMutableAttributedString, unindentedStyle: NSParagraphStyle) {
+        let source = text.string as NSString
+        let totalLength = source.length
+        guard totalLength > 0 else { return }
+
+        var location = 0
+        while location < totalLength {
+            let range = source.paragraphRange(for: NSRange(location: location, length: 0))
+            if Self.paragraphHasLeadingIndent(source, range: range) {
+                text.addAttribute(.paragraphStyle, value: unindentedStyle, range: range)
+            }
+            let next = NSMaxRange(range)
+            if next <= location { break }
+            location = next
+        }
+    }
+
+    private static func paragraphHasLeadingIndent(_ source: NSString, range: NSRange) -> Bool {
+        guard range.length > 0 else { return false }
+        let first = source.character(at: range.location)
+        // Ideographic full-width space (U+3000) or Tab already provides visual indentation.
+        if first == 0x3000 || first == 0x0009 {
+            return true
+        }
+        // Two or more regular/NBSP spaces at paragraph start also represent explicit indentation.
+        if range.length >= 2 && (first == 0x0020 || first == 0x00A0) {
+            let second = source.character(at: range.location + 1)
+            if second == 0x0020 || second == 0x00A0 || second == 0x3000 {
+                return true
+            }
+        }
+        return false
     }
 
     private static let marker = try! NSRegularExpression(pattern: #"(?m)^\[\[yuanyue-img:([^\]\r\n]+)\]\]$"#)
@@ -257,6 +328,7 @@ final class ReaderTypographyEngine: @unchecked Sendable {
             attachment.bounds = CGRect(origin: .zero, size: size)
             let alignment = NSMutableParagraphStyle()
             alignment.alignment = .center
+            alignment.firstLineHeadIndent = 0
             let run = NSAttributedString(string: "\u{FFFC}", attributes: [
                 .yuanYueInlineImageURL: url, .attachment: attachment, .paragraphStyle: alignment,
                 NSAttributedString.Key(kCTRunDelegateAttributeName as String): delegate

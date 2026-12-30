@@ -42,8 +42,8 @@ final class ReaderPaginator: @unchecked Sendable {
     }
     private let cache = NSCache<ReaderCacheKey<Key>, ReaderPagination>()
     private init() {
-        cache.countLimit = 24
-        cache.totalCostLimit = 36 * 1024 * 1024
+        cache.countLimit = 36
+        cache.totalCostLimit = 48 * 1024 * 1024
     }
 
     func cachedPagination(for document: ReaderDocument, pageSize: CGSize) -> ReaderPagination? {

@@ -1029,12 +1029,12 @@ enum XPathLiteExtractor {
 }
 
 struct WebDAVClient {
-    func listDirectory(connection: NASConnection, path: URL) async throws -> [NASItem] {
+    func listDirectory(connection: NASConnection, path: URL, timeoutInterval: TimeInterval = 15) async throws -> [NASItem] {
         guard connection.kind == .webDAV else {
             throw AppServiceError.unsupportedProtocol(connection.kind.title)
         }
 
-        let request = Self.authorizedRequest(url: path, connection: connection, method: "PROPFIND") { request in
+        let request = Self.authorizedRequest(url: path, connection: connection, method: "PROPFIND", timeoutInterval: timeoutInterval) { request in
             request.setValue("1", forHTTPHeaderField: "Depth")
         }
 
@@ -1075,13 +1075,13 @@ struct WebDAVClient {
         try Self.validate(response)
     }
 
-    func downloadFile(connection: NASConnection, item: NASItem, cache: LibraryCache) async throws -> URL {
+    func downloadFile(connection: NASConnection, item: NASItem, cache: LibraryCache, timeoutInterval: TimeInterval = 30) async throws -> URL {
         guard connection.kind == .webDAV else {
             throw AppServiceError.unsupportedProtocol(connection.kind.title)
         }
 
         if item.url.scheme == "https" || item.url.scheme == "http" {
-            let request = Self.authorizedRequest(url: item.url, connection: connection, method: "GET")
+            let request = Self.authorizedRequest(url: item.url, connection: connection, method: "GET", timeoutInterval: timeoutInterval)
             let (temporaryURL, response) = try await URLSession.shared.download(for: request)
             try Self.validate(response)
             return try cache.storeImport(for: item.url) { destination in
@@ -1100,9 +1100,10 @@ struct WebDAVClient {
         url: URL,
         connection: NASConnection,
         method: String,
+        timeoutInterval: TimeInterval = 15,
         configure: ((inout URLRequest) -> Void)? = nil
     ) -> URLRequest {
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, timeoutInterval: timeoutInterval)
         request.httpMethod = method
         request.setValue("NovelReaderApp WebDAV", forHTTPHeaderField: "User-Agent")
         if !connection.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

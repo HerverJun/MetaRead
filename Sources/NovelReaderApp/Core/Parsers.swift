@@ -47,7 +47,12 @@ struct PlainTextBookParser {
     }
 
     private func splitChapters(_ text: String) -> [Chapter] {
-        let lines = text.components(separatedBy: .newlines)
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{2028}", with: "\n")
+            .replacingOccurrences(of: "\u{2029}", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
         var chapters: [Chapter] = []
         var currentTitle = "正文"
         var buffer: [String] = []
@@ -696,6 +701,8 @@ private extension String {
 
     var readableHTMLText: String {
         strippingTags.htmlDecoded
+            .replacingOccurrences(of: "\u{2028}", with: "\n")
+            .replacingOccurrences(of: "\u{2029}", with: "\n")
             .replacingOccurrences(of: #"[ \t\r\u00A0]+"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"(?m)^ +| +$"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)

@@ -81,6 +81,16 @@ struct ReaderStylePanel: View {
                                 adjustment("段距", $store.readerTheme.paragraphSpacing, 4...28, 1)
                                 adjustment("字距", $store.readerTheme.effectiveCharacterSpacing, 0...4, 0.5)
                                 adjustment("首行缩进", $store.readerTheme.effectiveFirstLineIndent, 0...4, 0.5)
+                                HStack {
+                                    Text("段落对齐").frame(width: 68, alignment: .leading)
+                                    Picker("段落对齐", selection: $store.readerTheme.effectiveTextAlignment) {
+                                        ForEach(ReaderTextAlignment.allCases) { alignment in
+                                            Text(alignment.title).tag(alignment)
+                                        }
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .labelsHidden()
+                                }
                                 Toggle("加粗正文", isOn: $store.readerTheme.isBold)
                                 Button("恢复默认排版") {
                                     let t = ReaderTheme.classic
@@ -89,6 +99,7 @@ struct ReaderStylePanel: View {
                                     store.readerTheme.paragraphSpacing = t.paragraphSpacing
                                     store.readerTheme.characterSpacing = t.characterSpacing
                                     store.readerTheme.firstLineIndent = t.firstLineIndent
+                                    store.readerTheme.textAlignmentRawValue = nil
                                     store.readerTheme.customFontName = nil
                                     store.readerTheme.fontDesign = t.fontDesign
                                     store.readerTheme.isBold = t.isBold

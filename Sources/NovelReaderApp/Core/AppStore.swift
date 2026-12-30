@@ -22,6 +22,7 @@ final class AppStore: ObservableObject {
     @Published var isReaderServerReachable = false
     @Published var isReaderServerSyncing = false
     @Published var lastReaderServerSyncAt: Date?
+    @Published var readerServerSyncFeedback: ReaderServerSyncFeedback?
     @Published var showServerSetup = false
     @Published var readerServerRecoveryNotes: [UUID: String] = [:]
     @Published var readerServerSources: [ReaderServerBookSource] = []
@@ -222,7 +223,10 @@ final class AppStore: ObservableObject {
         } else if repairedPaths {
             saveMetadata()
         }
-        // Local reading is usable without a configured server; setup remains in Settings.
+        // Auto-present one-step passcode initialization only on a fresh setup with built-in bootstrap endpoint.
+        if nasConnections.isEmpty && Self.hasBuiltInBootstrapEndpoint && !hasDismissedBootstrapGuide {
+            showServerSetup = true
+        }
         if activityMessage == "正在加载本地书库" {
             activityMessage = "准备就绪"
         }
@@ -409,6 +413,21 @@ final class AppStore: ObservableObject {
 
     func markActiveBaseURL(_ url: URL, for connection: NASConnection) {
         activeNASBaseURLs[connection.id] = url
+    }
+
+    nonisolated static func isPrivateNetworkHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if host == "localhost" || host == "::1" || host.hasSuffix(".local") || host.hasSuffix(".lan") {
+            return true
+        }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        let (a, b) = (parts[0], parts[1])
+        if a == 10 || a == 127 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 100 && (64...127).contains(b) { return true }
+        return false
     }
 
     func startSearch(keyword: String) {

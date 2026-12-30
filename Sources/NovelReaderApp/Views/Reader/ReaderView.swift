@@ -128,7 +128,10 @@ struct ReaderView: View {
         }
         .task(id: chapter?.id) {
             let index = chapterIndex
-            if displayedBook.progress.chapterIndex != index || displayedBook.status == .unread {
+            // Preserve tail anchor when landing at the end of the previous chapter (backward turn);
+            // the mounted native view records the exact last-page anchor right after positioning.
+            if location.anchor == 0,
+               displayedBook.progress.chapterIndex != index || displayedBook.status == .unread {
                 store.updateProgress(bookID: book.id, chapterIndex: index,
                                      percentage: Double(index) / Double(max(1, displayedBook.chapters.count)))
             }
@@ -735,7 +738,7 @@ private extension ReaderView {
                             },
                                                              toggleHUD: { toggleHUD() },
                                                              setSidebar: layout.wide && theme.readingMode == .scroll ? { setSidebar($0) } : nil)
-                            let neighbors = [chapterIndex + 1, chapterIndex - 1].compactMap { index -> Chapter? in
+                            let neighbors = [chapterIndex - 1, chapterIndex + 1].compactMap { index -> Chapter? in
                                 guard currentBook.chapters.indices.contains(index) else { return nil }
                                 let adjacent = currentBook.chapters[index]
                                 return adjacent.hasReaderText ? adjacent : nil
@@ -794,9 +797,12 @@ private extension ReaderView {
         guard displayedBook.chapters.indices.contains(index), chapterIndex != index else { return }
         resetHUDTimer()
         location.capture?()
-        store.commitReadingProgress(bookID: book.id)
-        location = ReaderLocation(anchor: atEnd ? Int.max : 0)
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { chapterIndex = index }
+        let nextLocation = ReaderLocation(anchor: atEnd ? Int.max : 0)
+        if atEnd {
+            nextLocation.fraction = 1.0
+        }
+        location = nextLocation
+        chapterIndex = index
         showCatalog = false
     }
 
@@ -870,17 +876,30 @@ private struct PreparedChapterView: View {
         }
     }
 
-    private struct CacheKey: Hashable, Sendable {
+    private struct ChapterFingerprint: Hashable, Sendable {
         var chapterID: UUID
         var title: String
-        var contentHash: Int
-        var contentLength: Int
+        var utf16Length: Int
+        var prefix: String
+        var suffix: String
+
+        init(_ chapter: Chapter) {
+            chapterID = chapter.id
+            title = chapter.title
+            utf16Length = chapter.localText.utf16.count
+            prefix = String(chapter.localText.prefix(32))
+            suffix = String(chapter.localText.suffix(32))
+        }
+    }
+
+    private struct CacheKey: Hashable, Sendable {
+        var chapter: ChapterFingerprint
         var typography: ReaderTypographyKey
         var mode: ReaderReadingMode
         var layout: LayoutSignature
     }
 
-    private struct Request: Equatable, Sendable {
+    private struct Request: Sendable {
         var chapter: Chapter
         var typography: ReaderTypographyKey
         var mode: ReaderReadingMode
@@ -888,10 +907,7 @@ private struct PreparedChapterView: View {
 
         var cacheKey: CacheKey {
             CacheKey(
-                chapterID: chapter.id,
-                title: chapter.title,
-                contentHash: chapter.localText.hashValue,
-                contentLength: chapter.localText.utf16.count,
+                chapter: ChapterFingerprint(chapter),
                 typography: typography,
                 mode: mode,
                 layout: LayoutSignature(layout)
@@ -915,6 +931,7 @@ private struct PreparedChapterView: View {
         let currentRequest = request(for: native.chapter)
         let currentKey = currentRequest.cacheKey
         let adjacentRequests = neighbors.map(self.request(for:))
+        let adjacentKeys = adjacentRequests.map(\.cacheKey)
         let activeOutput = resolveDisplayOutput(for: currentRequest, key: currentKey)
 
         Group {
@@ -936,8 +953,9 @@ private struct PreparedChapterView: View {
                 ProgressView().accessibilityLabel("正在排版")
             }
         }
-        .task(id: currentRequest) {
-            if let cached = hotCache[currentKey] {
+        .task(id: currentKey) {
+            if let cached = hotCache[currentKey] ?? lookupSharedCache(for: currentRequest) {
+                storeInHotCache(cached, for: currentKey)
                 if output?.chapterID != cached.chapterID || output?.document !== cached.document ||
                     output?.pagination !== cached.pagination || output?.layout != cached.layout {
                     output = cached
@@ -953,24 +971,77 @@ private struct PreparedChapterView: View {
             storeInHotCache(prepared, for: currentKey)
             output = prepared
         }
-        .task(id: adjacentRequests) {
-            // Wait until a drag or a series of font changes settles before warming neighbors.
+        .task(id: adjacentKeys) {
+            // Short settle window before warming both previous and next chapters so rapid bidirectional turns stay instant.
             guard !adjacentRequests.isEmpty else { return }
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+
+            var missing: [(CacheKey, Request)] = []
             for next in adjacentRequests {
-                guard !Task.isCancelled else { return }
                 let nextKey = next.cacheKey
                 if hotCache[nextKey] != nil { continue }
-                let prepared = await Self.prepare(next, theme: theme, priority: .utility)
-                guard !Task.isCancelled else { return }
-                storeInHotCache(prepared, for: nextKey)
+                if let shared = lookupSharedCache(for: next) {
+                    storeInHotCache(shared, for: nextKey)
+                    continue
+                }
+                missing.append((nextKey, next))
+            }
+            guard !missing.isEmpty else { return }
+
+            let currentTheme = theme
+            await withTaskGroup(of: (CacheKey, Output)?.self) { group in
+                for (nextKey, nextRequest) in missing {
+                    group.addTask(priority: .utility) {
+                        guard !Task.isCancelled else { return nil }
+                        let prepared = await Self.prepare(nextRequest, theme: currentTheme, priority: .utility)
+                        guard !Task.isCancelled else { return nil }
+                        return (nextKey, prepared)
+                    }
+                }
+                for await item in group {
+                    guard !Task.isCancelled, let (nextKey, prepared) = item else { continue }
+                    storeInHotCache(prepared, for: nextKey)
+                }
             }
         }
+    }
+
+    private func lookupSharedCache(for request: Request) -> Output? {
+        guard let document = ReaderTypographyEngine.shared.cachedDocument(
+            chapter: request.chapter,
+            theme: theme,
+            maxImageWidth: request.layout.contentSize.width,
+            pageHeight: request.layout.contentSize.height
+        ) else {
+            return nil
+        }
+        if request.mode == .paged {
+            guard let pages = ReaderPaginator.shared.cachedPagination(
+                for: document,
+                pageSize: request.layout.contentSize
+            ), !pages.pages.isEmpty else {
+                return nil
+            }
+            return Output(chapterID: request.chapter.id,
+                          mode: request.mode,
+                          layout: request.layout,
+                          document: document,
+                          pagination: pages)
+        }
+        return Output(chapterID: request.chapter.id,
+                      mode: request.mode,
+                      layout: request.layout,
+                      document: document,
+                      pagination: nil)
     }
 
     private func resolveDisplayOutput(for request: Request, key: CacheKey) -> Output? {
         if let hit = hotCache[key] {
             return hit
+        }
+        if let shared = lookupSharedCache(for: request) {
+            return shared
         }
         if let output, output.chapterID == request.chapter.id, output.mode == request.mode {
             return output
@@ -984,7 +1055,7 @@ private struct PreparedChapterView: View {
             cacheOrder.remove(at: existingIndex)
         }
         cacheOrder.append(key)
-        let maxEntries = 8
+        let maxEntries = 12
         while cacheOrder.count > maxEntries {
             let evicted = cacheOrder.removeFirst()
             hotCache.removeValue(forKey: evicted)

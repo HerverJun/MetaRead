@@ -42,6 +42,25 @@ struct NASConnectionTestResult: Sendable, Equatable {
     var message: String
 }
 
+struct ReaderServerSyncFeedback: Sendable, Equatable {
+    enum Tone: Sendable, Equatable {
+        case success
+        case info
+        case failure
+    }
+
+    var tone: Tone
+    var title: String
+    var detail: String
+    var timestamp: Date
+}
+
+private enum ReaderServerReachabilityOutcome: Sendable {
+    case reachable(URL, isFallback: Bool)
+    case unauthorized(URL)
+    case unreachable(String)
+}
+
 private enum ReaderServerReadError: LocalizedError {
     case emptyDirectory
     case chapterNotMatched
@@ -231,93 +250,271 @@ extension AppStore {
 
     func syncLocalReadingStateWithReaderServerIfNeeded() async {
         guard !pendingReaderSyncBookIDs.isEmpty else { return }
-        await syncLocalReadingStateWithReaderServer()
+        await syncLocalReadingStateWithReaderServer(manual: false)
     }
 
-    func syncLocalReadingStateWithReaderServer() async {
+    func syncLocalReadingStateWithReaderServer(manual: Bool = false) async {
         guard let connection = readerServerConnection else {
             isReaderServerReachable = false
-            activityMessage = "还没有配置阅读服务器"
+            let msg = "还没有配置阅读服务器"
+            activityMessage = msg
+            if manual {
+                readerServerSyncFeedback = ReaderServerSyncFeedback(
+                    tone: .failure,
+                    title: "无法同步进度",
+                    detail: msg,
+                    timestamp: .now
+                )
+            }
             return
         }
 
-        let pendingIDs = pendingReaderSyncBookIDs
-        guard !pendingIDs.isEmpty else {
-            let reachable = await checkReaderServerReachability(connection)
-            isReaderServerReachable = reachable
-            activityMessage = reachable ? "阅读服务器在线，没有待同步进度" : "阅读服务器暂时不在线"
-            return
-        }
-
+        guard !isReaderServerSyncing else { return }
         isReaderServerSyncing = true
+        if manual {
+            readerServerSyncFeedback = nil
+        }
+        activityMessage = "正在连接阅读服务器…"
         defer { isReaderServerSyncing = false }
 
-        let reachable = await checkReaderServerReachability(connection)
-        isReaderServerReachable = reachable
-        guard reachable else {
-            activityMessage = "阅读服务器不在线，已保留 \(pendingIDs.count) 本待同步"
+        let probe = await probeReaderServerReachability(connection)
+        let matchedURL: URL
+        let usedFallback: Bool
+        switch probe {
+        case .reachable(let url, let isFallback):
+            isReaderServerReachable = true
+            matchedURL = url
+            usedFallback = isFallback
+        case .unauthorized:
+            isReaderServerReachable = false
+            let msg = "认证失败（401），请检查阅读服务器用户名和密码"
+            activityMessage = msg
+            readerServerSyncFeedback = ReaderServerSyncFeedback(
+                tone: .failure,
+                title: "进度同步失败",
+                detail: msg,
+                timestamp: .now
+            )
+            return
+        case .unreachable(let reason):
+            isReaderServerReachable = false
+            let pendingCount = pendingReaderSyncBookIDs.count
+            let msg = pendingCount > 0
+                ? "无法连接阅读服务器（\(reason)），已保留 \(pendingCount) 本待同步"
+                : "无法连接阅读服务器：\(reason)"
+            activityMessage = msg
+            readerServerSyncFeedback = ReaderServerSyncFeedback(
+                tone: .failure,
+                title: "连接失败",
+                detail: msg,
+                timestamp: .now
+            )
             return
         }
 
+        let routeLabel = routeTag(for: matchedURL, isFallback: usedFallback)
+        let pendingIDs = pendingReaderSyncBookIDs
         var completedIDs = Set<UUID>()
         var pushedCount = 0
         var localOnlyCount = 0
+        var lastFailureMessage: String?
 
-        for bookID in pendingIDs {
-            guard let book = books.first(where: { $0.id == bookID }) else {
-                completedIDs.insert(bookID)
-                continue
+        if !pendingIDs.isEmpty {
+            activityMessage = "正在上传 \(pendingIDs.count) 本阅读进度…"
+            for bookID in pendingIDs {
+                guard let book = books.first(where: { $0.id == bookID }) else {
+                    completedIDs.insert(bookID)
+                    continue
+                }
+
+                guard isReaderServerBackedBook(book) else {
+                    localOnlyCount += 1
+                    completedIDs.insert(bookID)
+                    continue
+                }
+
+                do {
+                    try await pushProgress(book, toReaderServer: connection)
+                    pushedCount += 1
+                    completedIDs.insert(bookID)
+                } catch {
+                    lastFailureMessage = Self.describeNetworkError(error)
+                }
             }
 
-            guard isReaderServerBackedBook(book) else {
-                localOnlyCount += 1
-                completedIDs.insert(bookID)
-                continue
+            pendingReaderSyncBookIDs.subtract(completedIDs)
+            if !completedIDs.isEmpty {
+                lastReaderServerSyncAt = .now
             }
+            persistReaderSyncState()
+        }
 
+        // On manual sync, also run a lightweight shelf progress check (single GET) so users get
+        // immediate two-way confirmation even when local pendingReaderSyncBookIDs is empty.
+        var pulledCount = 0
+        var pullErrorMessage: String?
+        if manual && lastFailureMessage == nil {
+            activityMessage = "正在核对服务器阅读进度…"
             do {
-                try await pushProgress(book, toReaderServer: connection)
-                pushedCount += 1
-                completedIDs.insert(bookID)
+                pulledCount = try await pullRemoteProgressSnapshot(from: connection)
+                lastReaderServerSyncAt = .now
+                persistReaderSyncState()
             } catch {
-                activityMessage = "部分进度暂未同步：\(error.localizedDescription)"
+                pullErrorMessage = Self.describeNetworkError(error)
             }
         }
 
-        pendingReaderSyncBookIDs.subtract(completedIDs)
-        if !completedIDs.isEmpty {
-            lastReaderServerSyncAt = .now
-        }
-        persistReaderSyncState()
+        let readerBackedCount = books.filter { isReaderServerBackedBook($0) }.count
+        let localBookCount = max(0, books.count - readerBackedCount)
 
-        if pendingReaderSyncBookIDs.isEmpty {
-            if pushedCount > 0 {
-                activityMessage = "已同步 \(pushedCount) 本阅读进度到 Reader 服务"
-            } else if localOnlyCount > 0 {
-                activityMessage = "本机书架进度已保留，纯本地书无需上传"
+        if let failure = lastFailureMessage ?? pullErrorMessage {
+            let remaining = pendingReaderSyncBookIDs.count
+            let detail: String
+            if pushedCount > 0 || remaining > 0 {
+                detail = "已上传 \(pushedCount) 本，仍有 \(remaining) 本失败（\(routeLabel)）：\(failure)"
             } else {
-                activityMessage = "阅读状态已同步"
+                detail = "通过\(routeLabel)核对失败：\(failure)"
             }
-        } else {
-            activityMessage = "已同步 \(pushedCount) 本，仍有 \(pendingReaderSyncBookIDs.count) 本待同步"
+            activityMessage = detail
+            readerServerSyncFeedback = ReaderServerSyncFeedback(
+                tone: .failure,
+                title: "进度同步未完成",
+                detail: detail,
+                timestamp: .now
+            )
+            return
         }
+
+        if pushedCount > 0 || pulledCount > 0 {
+            var parts: [String] = []
+            if pushedCount > 0 { parts.append("上传 \(pushedCount) 本") }
+            if pulledCount > 0 { parts.append("拉回更新 \(pulledCount) 本") }
+            if localOnlyCount > 0 { parts.append("跳过 \(localOnlyCount) 本纯本地/WebDAV 书") }
+            let detail = "已通过\(routeLabel)完成进度同步（\(parts.joined(separator: "，"))）。"
+            activityMessage = detail
+            readerServerSyncFeedback = ReaderServerSyncFeedback(
+                tone: .success,
+                title: "进度同步成功",
+                detail: detail,
+                timestamp: .now
+            )
+        } else if localOnlyCount > 0 {
+            let detail = "已通过\(routeLabel)连接，本机书架进度已保留；纯本地/WebDAV 导入书籍不上传至阅读服务器。"
+            activityMessage = detail
+            readerServerSyncFeedback = ReaderServerSyncFeedback(
+                tone: .info,
+                title: "无需上传进度",
+                detail: detail,
+                timestamp: .now
+            )
+        } else if readerBackedCount == 0 && localBookCount > 0 {
+            let detail = "已通过\(routeLabel)连接成功。当前书架仅含 \(localBookCount) 本本地/WebDAV 书（仅本机保存进度），在线书源书籍才会同步到阅读服务器。"
+            activityMessage = detail
+            readerServerSyncFeedback = ReaderServerSyncFeedback(
+                tone: .info,
+                title: "当前无待同步记录",
+                detail: detail,
+                timestamp: .now
+            )
+        } else {
+            let detail = "已通过\(routeLabel)核对 \(readerBackedCount) 本在线书籍，阅读进度均已是最新，无待同步记录。"
+            activityMessage = detail
+            readerServerSyncFeedback = ReaderServerSyncFeedback(
+                tone: .info,
+                title: "进度已是最新",
+                detail: detail,
+                timestamp: .now
+            )
+        }
+    }
+
+    private func pullRemoteProgressSnapshot(from connection: NASConnection) async throws -> Int {
+        let shelf: ReaderServerEnvelope<[ReaderServerShelfBook]> = try await readerServerGET(
+            "reader3/getShelfBookWithCacheInfo",
+            timeout: 8,
+            connection: connection
+        )
+        guard shelf.isSuccess, let shelfBooks = shelf.data else {
+            throw AppServiceError.serverError(shelf.errorMsg ?? "读取服务器进度失败")
+        }
+
+        var updatedCount = 0
+        for shelfBook in shelfBooks {
+            guard let remoteIndex = shelfBook.durChapterIndex, remoteIndex >= 0 else { continue }
+            guard let bookIndex = books.firstIndex(where: {
+                ($0.remoteBookURLString ?? $0.remoteBookURL?.absoluteString) == shelfBook.bookUrl
+                    || (URL(string: shelfBook.bookUrl) != nil && $0.remoteBookURL == URL(string: shelfBook.bookUrl))
+            }) else {
+                continue
+            }
+            let localBook = books[bookIndex]
+            guard !pendingReaderSyncBookIDs.contains(localBook.id),
+                  !localBook.chapters.isEmpty else {
+                continue
+            }
+            let targetLocalIndex = localBook.chapters.firstIndex(where: { ($0.remoteIndex ?? $0.index) == remoteIndex })
+                ?? min(remoteIndex, localBook.chapters.count - 1)
+            guard localBook.chapters.indices.contains(targetLocalIndex),
+                  localBook.progress.chapterIndex != targetLocalIndex else {
+                continue
+            }
+            let denominator = max(localBook.chapters.count - 1, 1)
+            books[bookIndex].progress = ReadingProgress(
+                chapterIndex: targetLocalIndex,
+                scrollOffset: 0,
+                percentage: Double(targetLocalIndex) / Double(denominator)
+            )
+            books[bookIndex].status = targetLocalIndex > 0 ? .reading : books[bookIndex].status
+            books[bookIndex].updatedAt = .now
+            if selectedBook?.id == books[bookIndex].id {
+                selectedBook = books[bookIndex]
+            }
+            updatedCount += 1
+        }
+        if updatedCount > 0 {
+            saveMetadata()
+        }
+        return updatedCount
+    }
+
+    private func routeTag(for url: URL, isFallback: Bool) -> String {
+        let host = url.host ?? url.absoluteString
+        let kind = isFallback ? "备用地址" : "主地址"
+        return "\(kind)（\(host)）"
     }
 
     func syncReaderServerShelfToLocal() async {
         guard let connection = readerServerConnection else {
             isReaderServerReachable = false
-            activityMessage = "还没有配置阅读服务器"
+            let msg = "还没有配置阅读服务器"
+            activityMessage = msg
+            readerServerSyncFeedback = ReaderServerSyncFeedback(
+                tone: .failure,
+                title: "无法同步书架",
+                detail: msg,
+                timestamp: .now
+            )
             return
         }
 
+        guard !isReaderServerSyncing else { return }
         isReaderServerSyncing = true
+        readerServerSyncFeedback = nil
+        activityMessage = "正在同步阅读服务器书架…"
         defer { isReaderServerSyncing = false }
 
         do {
             let shelf: ReaderServerEnvelope<[ReaderServerShelfBook]> = try await readerServerGET("reader3/getShelfBookWithCacheInfo", connection: connection)
             isReaderServerReachable = true
             guard shelf.isSuccess, let shelfBooks = shelf.data else {
-                activityMessage = shelf.errorMsg?.isEmpty == false ? shelf.errorMsg! : "Reader 书架同步失败"
+                let msg = shelf.errorMsg?.isEmpty == false ? shelf.errorMsg! : "Reader 书架同步失败"
+                activityMessage = msg
+                readerServerSyncFeedback = ReaderServerSyncFeedback(
+                    tone: .failure,
+                    title: "书架同步失败",
+                    detail: msg,
+                    timestamp: .now
+                )
                 return
             }
 
@@ -356,9 +553,26 @@ extension AppStore {
             lastReaderServerSyncAt = .now
             persistReaderSyncState()
             save()
-            activityMessage = "已同步 Reader 书架：新增 \(importedCount) 本，更新 \(updatedCount) 本"
+            let active = activeBaseURL(for: connection)
+            let tag = routeTag(for: active, isFallback: isUsingFallbackBaseURL(for: connection))
+            let msg = "已通过\(tag)同步书架：新增 \(importedCount) 本，更新 \(updatedCount) 本。"
+            activityMessage = msg
+            readerServerSyncFeedback = ReaderServerSyncFeedback(
+                tone: .success,
+                title: "书架同步完成",
+                detail: msg,
+                timestamp: .now
+            )
         } catch {
-            activityMessage = "Reader 书架同步失败：\(error.localizedDescription)"
+            let reason = Self.describeNetworkError(error)
+            let msg = "Reader 书架同步失败：\(reason)"
+            activityMessage = msg
+            readerServerSyncFeedback = ReaderServerSyncFeedback(
+                tone: .failure,
+                title: "书架同步失败",
+                detail: msg,
+                timestamp: .now
+            )
         }
     }
 
@@ -611,11 +825,16 @@ extension AppStore {
         switch connection.kind {
         case .readerServer:
             var lastErrorMessage = "无法连接到阅读服务器"
-            for candidate in orderedCandidates {
+            let prioritized = orderedCandidates.sorted { lhs, rhs in
+                Self.isPrivateNetworkHost(lhs.url) && !Self.isPrivateNetworkHost(rhs.url)
+            }
+            for (offset, candidate) in prioritized.enumerated() {
                 guard let probeURL = ReaderServerQueryEncoding.makeURL(baseURL: candidate.url, path: "") else {
                     continue
                 }
-                var request = URLRequest(url: probeURL, timeoutInterval: 5)
+                let hasMore = offset < prioritized.count - 1
+                let timeout: TimeInterval = (hasMore && Self.isPrivateNetworkHost(candidate.url)) ? 1.8 : 5.0
+                var request = URLRequest(url: probeURL, timeoutInterval: timeout)
                 request.httpMethod = "GET"
                 request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
                 request.setValue("Mozilla/5.0 YuanYue", forHTTPHeaderField: "User-Agent")
@@ -655,10 +874,15 @@ extension AppStore {
 
         case .webDAV:
             var lastErrorMessage = "无法连接 WebDAV 服务"
-            for candidate in orderedCandidates {
+            let prioritizedCandidates = orderedCandidates.sorted { lhs, rhs in
+                Self.isPrivateNetworkHost(lhs.url) && !Self.isPrivateNetworkHost(rhs.url)
+            }
+            for (offset, candidate) in prioritizedCandidates.enumerated() {
+                let hasMore = offset < prioritizedCandidates.count - 1
+                let timeout: TimeInterval = (hasMore && Self.isPrivateNetworkHost(candidate.url)) ? 2.0 : 8.0
                 let targetPath = resolvedWebDAVPath(baseURL: candidate.url, defaultPath: connection.defaultPath)
                 do {
-                    let items = try await webDAVClient.listDirectory(connection: connection, path: targetPath)
+                    let items = try await webDAVClient.listDirectory(connection: connection, path: targetPath, timeoutInterval: timeout)
                     markActiveBaseURL(candidate.url, for: connection)
                     let tag = candidate.isFallback ? "备用地址" : "主地址"
                     return NASConnectionTestResult(
@@ -713,9 +937,11 @@ extension AppStore {
         await browseNAS(connection) {
             var lastError: Error = AppServiceError.invalidResponse
             for (offset, candidateBase) in candidates.enumerated() {
+                let hasMore = offset < candidates.count - 1
+                let timeout: TimeInterval = (hasMore && Self.isPrivateNetworkHost(candidateBase)) ? 2.0 : 12.0
                 let target = self.rebasedWebDAVURL(path, in: connection, to: candidateBase)
                 do {
-                    let items = try await self.webDAVClient.listDirectory(connection: connection, path: target)
+                    let items = try await self.webDAVClient.listDirectory(connection: connection, path: target, timeoutInterval: timeout)
                     self.markActiveBaseURL(candidateBase, for: connection)
                     resolvedPath = target
                     return items
@@ -765,11 +991,13 @@ extension AppStore {
             var cachedURL: URL?
             var lastError: Error = AppServiceError.invalidResponse
             for (offset, candidateBase) in candidates.enumerated() {
+                let hasMore = offset < candidates.count - 1
+                let timeout: TimeInterval = (hasMore && Self.isPrivateNetworkHost(candidateBase)) ? 2.5 : 30.0
                 let targetURL = rebasedWebDAVURL(item.url, in: connection, to: candidateBase)
                 var candidateItem = item
                 candidateItem.url = targetURL
                 do {
-                    cachedURL = try await webDAVClient.downloadFile(connection: connection, item: candidateItem, cache: cache)
+                    cachedURL = try await webDAVClient.downloadFile(connection: connection, item: candidateItem, cache: cache, timeoutInterval: timeout)
                     markActiveBaseURL(candidateBase, for: connection)
                     break
                 } catch {
@@ -1155,10 +1383,25 @@ extension AppStore {
 
     // MARK: - Private Network & Fallback Layer
 
-    private func checkReaderServerReachability(_ connection: NASConnection) async -> Bool {
-        let candidates = candidateBaseURLs(for: connection)
-        for baseURL in candidates {
-            var request = URLRequest(url: baseURL, timeoutInterval: 3.5)
+    private func probeReaderServerReachability(_ connection: NASConnection) async -> ReaderServerReachabilityOutcome {
+        var candidates: [(url: URL, isFallback: Bool)] = [(connection.baseURL, false)]
+        if let fallback = connection.fallbackURL, fallback != connection.baseURL {
+            candidates.append((fallback, true))
+        }
+        // Prefer LAN first with a tight 1.5s timeout so home Wi-Fi hits local NAS in milliseconds
+        // while cellular/VPN falls back to public HTTPS quickly without stalling.
+        let ordered = candidates.sorted { lhs, rhs in
+            let leftPrivate = Self.isPrivateNetworkHost(lhs.url)
+            let rightPrivate = Self.isPrivateNetworkHost(rhs.url)
+            if leftPrivate != rightPrivate { return leftPrivate }
+            return !lhs.isFallback && rhs.isFallback
+        }
+
+        var lastFailure = "连接超时或服务器未响应"
+        for (offset, candidate) in ordered.enumerated() {
+            let hasMore = offset < ordered.count - 1
+            let timeout: TimeInterval = (hasMore && Self.isPrivateNetworkHost(candidate.url)) ? 1.5 : 5.0
+            var request = URLRequest(url: candidate.url, timeoutInterval: timeout)
             request.httpMethod = "GET"
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             request.setValue("Mozilla/5.0 YuanYue", forHTTPHeaderField: "User-Agent")
@@ -1167,17 +1410,25 @@ extension AppStore {
             }
             do {
                 let (_, response) = try await readerSession.data(for: request)
-                guard let http = response as? HTTPURLResponse else { continue }
-                if (200..<500).contains(http.statusCode) {
-                    markActiveBaseURL(baseURL, for: connection)
-                    return true
+                guard let http = response as? HTTPURLResponse else {
+                    lastFailure = "服务器响应格式无效"
+                    continue
                 }
+                if http.statusCode == 401 {
+                    return .unauthorized(candidate.url)
+                }
+                if (200..<500).contains(http.statusCode) {
+                    markActiveBaseURL(candidate.url, for: connection)
+                    return .reachable(candidate.url, isFallback: candidate.isFallback)
+                }
+                lastFailure = "服务器返回 HTTP \(http.statusCode)"
             } catch {
-                if Task.isCancelled { return false }
+                if Task.isCancelled { return .unreachable("操作已取消") }
+                lastFailure = Self.describeNetworkError(error)
                 continue
             }
         }
-        return false
+        return .unreachable(lastFailure)
     }
 
     private func pushProgress(_ book: Book, toReaderServer connection: NASConnection) async throws {
@@ -1185,9 +1436,20 @@ extension AppStore {
             throw AppServiceError.invalidResponse
         }
 
-        // A server-side source change also changes the chapter indices used for progress.
-        let route = try await resolveReaderServerRoute(for: book, connection: connection)
-        let serverIndex = try matchedReaderServerIndex(for: book.chapters[book.progress.chapterIndex], route: route)
+        let chapter = book.chapters[book.progress.chapterIndex]
+        // Reuse cached session route when available to avoid re-fetching full chapter lists on every sync;
+        // refresh once if the server-side source has changed.
+        let route: ReaderServerRoute
+        let serverIndex: Int
+        do {
+            let initialRoute = try await resolveReaderServerRoute(for: book, connection: connection, forceRefresh: false)
+            serverIndex = try matchedReaderServerIndex(for: chapter, route: initialRoute)
+            route = initialRoute
+        } catch {
+            let refreshedRoute = try await resolveReaderServerRoute(for: book, connection: connection, forceRefresh: true)
+            serverIndex = try matchedReaderServerIndex(for: chapter, route: refreshedRoute)
+            route = refreshedRoute
+        }
 
         let bodyData = try JSONSerialization.data(withJSONObject: [
             "url": route.book.bookUrl,
@@ -1197,12 +1459,12 @@ extension AppStore {
             path: "reader3/saveBookProgress",
             method: "POST",
             bodyData: bodyData,
-            timeout: 5,
+            timeout: 8,
             connection: connection
         )
         if let envelope = try? JSONDecoder.appDecoder.decode(ReaderServerStatusEnvelope.self, from: data),
            !envelope.isSuccess {
-            throw AppServiceError.invalidResponse
+            throw AppServiceError.serverError(envelope.errorMsg ?? "阅读服务器拒绝保存进度")
         }
     }
 
@@ -1234,7 +1496,11 @@ extension AppStore {
                 continue
             }
             let hasMore = offset < candidates.count - 1
-            let effectiveTimeout = hasMore ? min(timeout, 6) : timeout
+            let effectiveTimeout: TimeInterval = if hasMore {
+                Self.isPrivateNetworkHost(baseURL) ? min(timeout, 1.8) : min(timeout, 6)
+            } else {
+                timeout
+            }
 
             var request = URLRequest(url: url, timeoutInterval: effectiveTimeout)
             request.httpMethod = method
@@ -1260,7 +1526,16 @@ extension AppStore {
                     markActiveBaseURL(baseURL, for: connection)
                     return (data, http, baseURL)
                 }
-                lastError = AppServiceError.invalidResponse
+                if http.statusCode == 401 {
+                    throw AppServiceError.unauthorized
+                }
+                if http.statusCode == 403 {
+                    throw AppServiceError.forbidden
+                }
+                if http.statusCode == 429 {
+                    throw AppServiceError.serverError("请求过于频繁（HTTP 429），请稍后再试")
+                }
+                lastError = AppServiceError.serverError("服务器返回 HTTP \(http.statusCode)")
                 if hasMore && [502, 503, 504].contains(http.statusCode) {
                     continue
                 }
@@ -1427,8 +1702,11 @@ extension AppStore {
         "\(connection.id)|\(connection.baseURL.absoluteString)|\(connection.username)|\(book.remoteBookURLString ?? book.remoteBookURL?.absoluteString ?? "")"
     }
 
-    private func resolveReaderServerRoute(for book: Book, connection: NASConnection) async throws -> ReaderServerRoute {
+    private func resolveReaderServerRoute(for book: Book, connection: NASConnection, forceRefresh: Bool = false) async throws -> ReaderServerRoute {
         let key = readerServerRouteKey(for: book, connection: connection)
+        if !forceRefresh, let cached = readerServerRoutes[key] {
+            return cached
+        }
         if let pending = readerServerRouteRequests[key] { return try await pending.value }
         let task = Task { @MainActor in
             let shelf: ReaderServerEnvelope<[ReaderServerShelfBook]> = try await self.readerServerGET(
