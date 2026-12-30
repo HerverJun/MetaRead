@@ -23,44 +23,47 @@
                                     <constraint firstAttribute="width" constant="80" id="icon-width"/>
                                     <constraint firstAttribute="height" constant="80" id="icon-height"/>
                                 </constraints>
+                                <userDefinedRuntimeAttributes>
+                                    <userDefinedRuntimeAttribute type="number" keyPath="layer.cornerRadius">
+                                        <real key="value" value="18"/>
+                                    </userDefinedRuntimeAttribute>
+                                    <userDefinedRuntimeAttribute type="boolean" keyPath="layer.masksToBounds" value="YES"/>
+                                </userDefinedRuntimeAttributes>
                             </imageView>
 
-                            <!-- App name: "元阅" -->
-                            <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" text="元阅" textAlignment="center" lineBreakMode="middleTruncation" translatesAutoresizingMaskIntoConstraints="NO" id="app-name-label">
-                                <rect key="frame" x="96.5" y="446" width="200" height="18"/>
-                                <fontDescription type="system" weight="medium" pointSize="15"/>
-                                <color key="textColor" red="0.172549019" green="0.227450980" blue="0.290196078" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+                            <!-- App name: "蘅芜书斋" -->
+                            <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" text="蘅芜书斋" textAlignment="center" lineBreakMode="middleTruncation" translatesAutoresizingMaskIntoConstraints="NO" id="app-name-label">
+                                <rect key="frame" x="96.5" y="446" width="200" height="22"/>
+                                <fontDescription key="system" weight="medium" pointSize="17"/>
+                                <color key="textColor" red="0.129411765" green="0.211764706" blue="0.180392157" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
                                 <constraints>
                                     <constraint firstAttribute="width" constant="200" id="name-label-width"/>
                                 </constraints>
                                 <nil key="highlightedColor"/>
                             </label>
 
-                            <!-- Sub-tagline: "MetaRead" -->
-                            <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" text="MetaRead" textAlignment="center" lineBreakMode="middleTruncation" translatesAutoresizingMaskIntoConstraints="NO" id="sub-label">
-                                <rect key="frame" x="156.5" y="468" width="80" height="16"/>
-                                <fontDescription type="system" pointSize="10"/>
-                                <color key="textColor" red="0.469" green="0.439" blue="0.392" alpha="0.55" colorSpace="custom" customColorSpace="sRGB"/>
+                            <!-- Sub-tagline: "蘅芷清芬" -->
+                            <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" text="蘅芷清芬" textAlignment="center" lineBreakMode="middleTruncation" translatesAutoresizingMaskIntoConstraints="NO" id="sub-label">
+                                <rect key="frame" x="106.5" y="474" width="180" height="16"/>
+                                <fontDescription key="system" pointSize="12"/>
+                                <color key="textColor" red="0.301960784" green="0.400000000" blue="0.360784314" alpha="0.72" colorSpace="custom" customColorSpace="sRGB"/>
                                 <constraints>
-                                    <constraint firstAttribute="width" constant="80" id="sub-label-width"/>
+                                    <constraint firstAttribute="width" constant="180" id="sub-label-width"/>
                                 </constraints>
                                 <nil key="highlightedColor"/>
                             </label>
 
                         </subviews>
                         <viewLayoutGuide key="safeArea" id="launch-safe-area"/>
-                        <!-- Background: warm parchment #EDEAE3 -->
-                        <color key="backgroundColor" red="0.929411764" green="0.917647058" blue="0.890196078" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+                        <!-- Background: serene celadon-ivory #EFF3EF -->
+                        <color key="backgroundColor" red="0.937254902" green="0.952941176" blue="0.937254902" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
                         <constraints>
-                            <!-- Icon image: centered horizontally, centered vertically −40pt -->
                             <constraint firstItem="icon-image" firstAttribute="centerX" secondItem="launch-view" secondAttribute="centerX" id="icon-cx"/>
                             <constraint firstItem="icon-image" firstAttribute="centerY" secondItem="launch-view" secondAttribute="centerY" constant="-40" id="icon-cy"/>
-                            <!-- App name: centered horizontally, 20pt below icon -->
                             <constraint firstItem="app-name-label" firstAttribute="centerX" secondItem="launch-view" secondAttribute="centerX" id="name-cx"/>
                             <constraint firstItem="app-name-label" firstAttribute="top" secondItem="icon-image" secondAttribute="bottom" constant="20" id="name-top"/>
-                            <!-- Sub-tagline: centered horizontally, 4pt below app name -->
                             <constraint firstItem="sub-label" firstAttribute="centerX" secondItem="launch-view" secondAttribute="centerX" id="sub-cx"/>
-                            <constraint firstItem="sub-label" firstAttribute="top" secondItem="app-name-label" secondAttribute="bottom" constant="4" id="sub-top"/>
+                            <constraint firstItem="sub-label" firstAttribute="top" secondItem="app-name-label" secondAttribute="bottom" constant="6" id="sub-top"/>
                         </constraints>
                     </view>
                 </viewController>

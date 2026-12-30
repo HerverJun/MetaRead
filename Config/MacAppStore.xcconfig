@@ -1,7 +1,7 @@
 // Pass only to the NovelReader-macOS scheme with xcodebuild -xcconfig.
 // Local builds keep their original identifier and Application Support path.
 PRODUCT_BUNDLE_IDENTIFIER = com.cyberzen.reader
-PRODUCT_NAME = 元阅
+PRODUCT_NAME = 蘅芜书斋
 PRODUCT_MODULE_NAME = NovelReader_macOS
 CODE_SIGN_ENTITLEMENTS = Config/MacAppStore.entitlements
 CODE_SIGN_STYLE = Automatic

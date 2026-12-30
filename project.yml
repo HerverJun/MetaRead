@@ -28,8 +28,8 @@ targets:
     info:
       path: Config/iOS-Info.plist
       properties:
-        CFBundleDisplayName: 元阅 Pro
-        CFBundleName: 元阅 Pro
+        CFBundleDisplayName: 蘅芜书斋
+        CFBundleName: 蘅芜书斋
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
@@ -104,8 +104,8 @@ targets:
     info:
       path: Config/macOS-Info.plist
       properties:
-        CFBundleDisplayName: 元阅
-        CFBundleName: 元阅
+        CFBundleDisplayName: 蘅芜书斋
+        CFBundleName: 蘅芜书斋
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
@@ -162,8 +162,8 @@ targets:
     info:
       path: Config/tvOS-Info.plist
       properties:
-        CFBundleDisplayName: 元阅
-        CFBundleName: 元阅
+        CFBundleDisplayName: 蘅芜书斋
+        CFBundleName: 蘅芜书斋
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSLocalNetworkUsageDescription: 用于连接家中的阅读服务器。

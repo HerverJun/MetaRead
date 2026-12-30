@@ -144,7 +144,7 @@ private struct WorkspaceLayout: View {
             .scrollContentBackground(.hidden)
             .background(AppTheme.background)
             .navigationSplitViewColumnWidth(min: 160, ideal: 180)
-            .navigationTitle("元阅")
+            .navigationTitle("蘅芜书斋")
         } detail: {
             switch selection ?? .shelf {
             case .shelf:     ShelfView().environmentObject(store)
@@ -406,28 +406,35 @@ private struct StartupLoadingView: View {
     var isAnimating: Bool
 
     var body: some View {
-        GeometryReader { proxy in
-            let imageWidth = min(proxy.size.width * 0.54, 280)
+        ZStack {
+            Color(red: 0.937, green: 0.953, blue: 0.937).ignoresSafeArea()
 
-            ZStack {
-                AppTheme.background.ignoresSafeArea()
+            VStack(spacing: 0) {
+                Image("LaunchIcon")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 80, height: 80)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .shadow(color: .black.opacity(0.10), radius: 14, x: 0, y: 6)
+                    .scaleEffect(isAnimating ? 1.018 : 0.99)
+                    .animation(.easeInOut(duration: 0.86).repeatForever(autoreverses: true), value: isAnimating)
 
-                VStack(spacing: 14) {
-                    Image("Image2")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: imageWidth)
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .shadow(color: .black.opacity(0.16), radius: 24, x: 0, y: 14)
-                        .scaleEffect(isAnimating ? 1.014 : 0.992)
-                        .animation(.easeInOut(duration: 0.86).repeatForever(autoreverses: true), value: isAnimating)
+                Text("蘅芜书斋")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(Color(red: 0.129, green: 0.212, blue: 0.180))
+                    .padding(.top, 20)
 
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(AppTheme.accent.opacity(0.62))
-                }
-                .offset(y: -18)
+                Text("蘅芷清芬")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color(red: 0.302, green: 0.400, blue: 0.361).opacity(0.72))
+                    .padding(.top, 6)
+
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Color(red: 0.302, green: 0.400, blue: 0.361).opacity(0.62))
+                    .padding(.top, 20)
             }
+            .offset(y: -14)
         }
     }
 }
