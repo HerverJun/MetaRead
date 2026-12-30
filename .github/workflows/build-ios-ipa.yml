@@ -9,7 +9,7 @@ on:
       runner:
         description: "GitHub macOS runner"
         required: false
-        default: "macos-latest"
+        default: "macos-26"
         type: choice
         options:
           - macos-latest
@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   build-ios-ipa:
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 15
 
     steps:

@@ -23,12 +23,6 @@
                                     <constraint firstAttribute="width" constant="80" id="icon-width"/>
                                     <constraint firstAttribute="height" constant="80" id="icon-height"/>
                                 </constraints>
-                                <userDefinedRuntimeAttributes>
-                                    <userDefinedRuntimeAttribute type="number" keyPath="layer.cornerRadius">
-                                        <real key="value" value="18"/>
-                                    </userDefinedRuntimeAttribute>
-                                    <userDefinedRuntimeAttribute type="boolean" keyPath="layer.masksToBounds" value="YES"/>
-                                </userDefinedRuntimeAttributes>
                             </imageView>
 
                             <!-- App name: "蘅芜书斋" -->
